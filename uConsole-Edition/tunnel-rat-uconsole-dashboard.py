@@ -1694,6 +1694,49 @@ def wifi_ap_password():
     log('AP password changed — restarting AP')
     return jsonify({'ok': True, 'msg': 'Saved. The AP restarts in 2 seconds; rejoin with the new password.'})
 
+@app.route('/api/wifi/ap/toggle', methods=['POST'])
+@_nm_error
+def wifi_ap_toggle():
+    """Broadcast the tunnel-rat AP on/off. This device has one radio, so turning
+    it ON takes AP_IFACE off the Wi-Fi uplink; OFF reconnects the saved uplink."""
+    b = request.get_json(silent=True) or {}
+    want = bool(b.get('on'))
+    prev_file = '/opt/tunnel-rat/config/ap-prev-wifi.txt'
+    if want:
+        ssid = (b.get('ssid') or _ap_status().get('ssid') or 'tunnel-rat').strip()[:32] or 'tunnel-rat'
+        pw = (b.get('password') or 'tunnelrat').strip()
+        if not (8 <= len(pw) <= 63):
+            pw = 'tunnelrat'
+        # remember the current wlan0 uplink connection so OFF can restore it
+        rc, o, _ = _nm(['-t', '-f', 'NAME,TYPE,DEVICE', 'connection', 'show', '--active'])
+        for line in o.splitlines():
+            p = _nm_split(line)
+            if len(p) >= 3 and p[1] in ('802-11-wireless', 'wifi') and p[2] == AP_IFACE and p[0] != AP_CON:
+                try:
+                    os.makedirs(os.path.dirname(prev_file), exist_ok=True)
+                    with open(prev_file, 'w') as f:
+                        f.write(p[0])
+                except Exception:
+                    pass
+                break
+        _nm(['connection', 'delete', AP_CON])          # drop any stale profile
+        rc, o, e = _nm(['device', 'wifi', 'hotspot', 'ifname', AP_IFACE,
+                        'con-name', AP_CON, 'ssid', ssid, 'password', pw], timeout=30)
+        if rc != 0:
+            return jsonify({'ok': False, 'error': (e or o).strip() or 'could not start the AP'})
+        log(f'AP broadcast ON: {ssid}')
+        return jsonify({'ok': True, 'on': True, 'ssid': ssid, 'password': pw,
+                        'ip': _ap_status().get('ip', '')})
+    else:
+        _nm(['connection', 'down', AP_CON], timeout=15)
+        prev = _read_file(prev_file).strip()
+        if prev:
+            _nm(['connection', 'up', prev], timeout=30)
+        else:
+            _nm(['device', 'connect', AP_IFACE], timeout=30)
+        log('AP broadcast OFF')
+        return jsonify({'ok': True, 'on': False, 'restored': prev})
+
 
 # ── WiFi Pineapple Pager ─────────────────────────────────────────────
 # The Pager's recon payload POSTs its JSON loot to /api/remote/pineapple
@@ -2289,6 +2332,45 @@ def pp_appstart():
         out = PP.cmd(f'appstart {app_id}', timeout=4)
         log(f'PortaPack app: {app_id}')
         return jsonify({'ok': True, 'output': out or f'Started {app_id}'})
+    except Exception as e:
+        return _pp_err(e)
+
+# --- Folder-stack launcher: open apps by navigating the device's OWN menu
+#     (read the live screen, then tap/press it) instead of `appstart`, which
+#     hard-faults certain Mayhem apps (Audio, FM, …). ------------------------
+@app.route('/api/pp/menu')
+@require_api_key
+def pp_menu():
+    """Read what's on the PortaPack screen right now via Mayhem's accessibility
+    output, so the folder stack mirrors the device's own Receive/Transmit menu."""
+    try:
+        raw = PP.cmd('accessibility_readall', timeout=6)
+    except Exception as e:
+        return _pp_err(e)
+    items = []
+    for line in raw.split('\n'):
+        s = line.strip()
+        if not s or s.startswith(('ch>', 'accessibility')):
+            continue
+        # some Mayhem builds append the widget's tap coordinates — keep them
+        x = y = None
+        m = re.search(r'[\[(]?\s*(\d{1,3})\s*[,x]\s*(\d{1,3})\s*[\])]?\s*$', s)
+        if m:
+            x, y = int(m.group(1)), int(m.group(2))
+            s = s[:m.start()].strip(' :-\t') or s
+        items.append({'label': s, 'x': x, 'y': y})
+    return jsonify({'ok': True, 'items': items, 'raw': raw})
+
+@app.route('/api/pp/home', methods=['POST'])
+@require_api_key
+def pp_home():
+    """Walk the PortaPack back to its home screen with the Left/back button, so
+    the folder stack always starts from a known place."""
+    try:
+        for _ in range(6):
+            PP.cmd('button 2', timeout=1)   # 2 = Left / back
+            time.sleep(0.12)
+        return jsonify({'ok': True})
     except Exception as e:
         return _pp_err(e)
 
@@ -4158,14 +4240,24 @@ into Mayhem (remote control)."><span class="icon">📟</span>Mayhem mode</button
       <button class="tool-btn" onclick="ppScreenshot()"><span class="icon">📸</span>Save screenshot → FILES</button>
       <button class="tool-btn" onclick="ppRtcSync()" data-tip="Set the PortaPack clock
 from the NanoPi (UTC)."><span class="icon">🕒</span>Sync clock (UTC)</button>
-      <div class="section-label">APPS</div>
-      <div style="display:flex;gap:6px;margin-bottom:6px">
-        <select id="pp-apps" style="flex:1;min-width:0;background:var(--card);border:1px solid var(--border);color:var(--sec);padding:5px;border-radius:3px;font-family:inherit;font-size:.74em">
-          <option value="">— tap 🔄 to load apps —</option>
-        </select>
-        <button class="tool-btn" style="width:auto;margin:0" onclick="ppLoadApps()"><span class="icon">🔄</span></button>
+      <div class="section-label">APP LAUNCHER — FOLDER STACK</div>
+      <div style="display:flex;gap:6px;margin-bottom:5px">
+        <button class="tool-btn" style="width:auto;margin:0" onclick="ppStackHome()" data-tip="Go to the PortaPack home screen and read the Receive / Transmit menu.">🏠 Home</button>
+        <button class="tool-btn" style="width:auto;margin:0" onclick="ppStackBack()">↩ Back</button>
+        <button class="tool-btn" style="width:auto;margin:0" onclick="ppStackRead()"><span class="icon">🔄</span></button>
       </div>
-      <button class="tool-btn" onclick="ppStartApp()"><span class="icon">▶</span>Launch app</button>
+      <div id="pp-stack-crumb" style="font-size:.68em;color:var(--dim);margin-bottom:4px">— tap 🏠 to read the Receive / Transmit menu —</div>
+      <div id="pp-stack-list" style="display:flex;flex-direction:column;gap:3px;margin-bottom:8px"></div>
+      <details style="margin-bottom:6px">
+        <summary style="font-size:.66em;color:var(--dim);cursor:pointer">Advanced: force-launch (appstart — may crash Audio/FM)</summary>
+        <div style="display:flex;gap:6px;margin:6px 0">
+          <select id="pp-apps" style="flex:1;min-width:0;background:var(--card);border:1px solid var(--border);color:var(--sec);padding:5px;border-radius:3px;font-family:inherit;font-size:.74em">
+            <option value="">— tap 🔄 to load apps —</option>
+          </select>
+          <button class="tool-btn" style="width:auto;margin:0" onclick="ppLoadApps()"><span class="icon">🔄</span></button>
+        </div>
+        <button class="tool-btn" onclick="ppStartApp()"><span class="icon">▶</span>Force-launch (appstart)</button>
+      </details>
       <div class="section-label">SHELL</div>
       <div style="display:flex;gap:6px;margin-bottom:5px">
         <input id="pp-cmd" class="winput" placeholder="sysinfo, radioinfo, ls /CAPTURES…" onkeydown="if(event.key==='Enter')ppSend()">
@@ -4261,6 +4353,11 @@ GPS-tagged .txt sidecar."><span class="icon">⏺</span>Record IQ → FILES</butt
       <div id="wifi-saved" class="wlist"></div>
       <div class="section-label">TUNNEL-RAT AP</div>
       <div id="wifi-ap" class="wbox">—</div>
+      <div style="display:flex;gap:4px;margin-bottom:5px">
+        <input id="ap-ssid" placeholder="AP name (SSID)" value="tunnel-rat" class="winput" style="flex:1">
+        <button id="ap-toggle" class="tool-btn" style="margin:0;width:auto;min-width:96px" onclick="apToggle()">BROADCAST</button>
+      </div>
+      <div style="font-size:.66em;color:var(--dim);margin-bottom:6px">On = wlan0 becomes the AP and leaves your Wi-Fi uplink (single radio). Off restores it. The dashboard stays at 127.0.0.1:8080 either way.</div>
       <div style="display:flex;gap:4px;margin-bottom:6px">
         <input id="ap-pw" type="password" placeholder="new AP password (8+)" class="winput">
         <button class="tool-btn" style="margin:0;width:auto" onclick="apSetPassword()">SET</button>
@@ -4775,7 +4872,7 @@ function switchTab(id, btn) {
   document.querySelectorAll('.tab-content').forEach(t=>t.classList.remove('active'));
   const lc = document.getElementById('left-'+id);
   if(lc) lc.classList.add('active');
-  if(id==='wifi'){ wifiStatus(); loadAdapters(); }
+  if(id==='wifi'){ wifiStatus(); loadAdapters(); apRefreshState(); }
   if(id==='anon') pgpEnsureLib();
   if(id==='pineapple'){ pagerRefresh(); loadPayloads(); }
   if(id==='files') loadFiles();
@@ -6267,6 +6364,33 @@ function apSetPassword(){
   }).catch(()=>wifiMsg('The AP is restarting. Rejoin it with the new password.'));
 }
 
+function apReflect(on){
+  const btn=document.getElementById('ap-toggle'); if(!btn) return;
+  btn.dataset.on = on?'1':'0';
+  btn.textContent = on?'■ STOP AP':'BROADCAST';
+  btn.style.color = on?'#33ff66':'';
+}
+function apRefreshState(){
+  fetch('/api/wifi/status',{headers:{'X-API-Key':TR_KEY}}).then(r=>r.json())
+    .then(d=>{ if(d.ok && d.ap) apReflect(!!d.ap.active); }).catch(()=>{});
+}
+function apToggle(){
+  const btn=document.getElementById('ap-toggle');
+  const turningOn = btn.dataset.on!=='1';
+  const ssid=(document.getElementById('ap-ssid').value||'tunnel-rat').trim();
+  if(turningOn && !confirm('Broadcast "'+ssid+'"? wlan0 switches to AP mode and drops your Wi-Fi uplink (and any remote link) until you turn it off. The dashboard stays reachable at 127.0.0.1:8080.')) return;
+  btn.disabled=true; btn.textContent=turningOn?'starting…':'stopping…';
+  postJSON('/api/wifi/ap/toggle',{on:turningOn, ssid:ssid}).then(d=>{
+    btn.disabled=false;
+    if(!d.ok){ wifiMsg(d.error||'AP toggle failed',true); apReflect(!turningOn); return; }
+    if(d.on){ wifiMsg('AP "'+d.ssid+'" broadcasting'+(d.ip?(' at '+d.ip):'')+' — password '+(d.password||'tunnelrat'),false); }
+    else { wifiMsg('AP off'+(d.restored?(' — reconnected '+d.restored):'. Rejoin Wi-Fi if needed.'),false); }
+    apReflect(d.on);
+    setTimeout(wifiStatus, 1500);
+  }).catch(e=>{ btn.disabled=false; apRefreshState();
+    wifiMsg('AP toggle: '+e+' — if the uplink dropped, the dashboard is still at 127.0.0.1:8080',true); });
+}
+
 // ── Pineapple Pager tab ──────────────────────────────────────────────
 let pagerFiles=[], pagerAPs=[], pagerFile='';
 
@@ -6530,6 +6654,58 @@ function ppStartApp(){
     ppInfo('PORTAPACK APPS', d.ok ? d.output : ('Error: '+d.error), !d.ok);
     setTimeout(()=>ppFrame(true),400);
   }).catch(e=>ppInfo('PORTAPACK APPS','Error: '+e,true));
+}
+
+// ---- Folder-stack launcher: Receive/Transmit -> tool, by driving the
+//      PortaPack's own menu (read live screen, then tap/press). No appstart.
+let ppStack=[];
+function ppStackRender(items){
+  const list=document.getElementById('pp-stack-list');
+  const crumb=document.getElementById('pp-stack-crumb');
+  crumb.textContent='Home'+(ppStack.length?' › '+ppStack.join(' › '):'');
+  list.innerHTML='';
+  if(!items || !items.length){
+    list.innerHTML='<div style="font-size:.68em;color:var(--dim)">Nothing read. Make sure the PortaPack is in Mayhem mode, then tap 🔄.</div>';
+    return;
+  }
+  items.forEach(it=>{
+    const b=document.createElement('button');
+    b.className='tool-btn'; b.style.margin='0'; b.style.textAlign='left';
+    b.innerHTML='<span class="icon">▸</span>'+(it.label||'(item)');
+    b.onclick=()=>ppStackOpen(it);
+    list.appendChild(b);
+  });
+}
+function ppStackRead(){
+  const crumb=document.getElementById('pp-stack-crumb'); if(crumb) crumb.textContent='reading menu…';
+  ppApi('/api/pp/menu').then(d=>{
+    if(!d.ok){ ppInfo('PORTAPACK','Menu read failed: '+d.error,true);
+      const l=document.getElementById('pp-stack-list'); if(l) l.innerHTML='';
+      if(crumb) crumb.textContent='— not in Mayhem mode —'; return; }
+    ppStackRender(d.items);
+  }).catch(e=>ppInfo('PORTAPACK','Error: '+e,true));
+}
+function ppStackHome(){
+  ppStack=[];
+  ppApi('/api/pp/home',{}).then(()=>{ setTimeout(()=>{ ppStackRead(); ppFrame(true); },500); })
+    .catch(e=>ppInfo('PORTAPACK','Error: '+e,true));
+}
+function ppStackBack(){
+  if(ppStack.length) ppStack.pop();
+  ppApi('/api/pp/button',{button:'left'}).then(()=>{ setTimeout(()=>{ ppStackRead(); ppFrame(true); },400); })
+    .catch(e=>ppInfo('PORTAPACK','Error: '+e,true));
+}
+function ppStackOpen(it){
+  // Open it the device's own way — tap its icon. Never appstart (that faults).
+  if(it.x!=null && it.y!=null){
+    ppApi('/api/pp/touch',{x:it.x,y:it.y}).then(()=>{
+      ppStack.push(it.label);
+      setTimeout(()=>{ ppStackRead(); ppFrame(true); },500);
+    }).catch(e=>ppInfo('PORTAPACK','Error: '+e,true));
+  } else {
+    ppInfo('PORTAPACK','Open "'+it.label+'" on the mirror (tap its icon) or move the D-pad to it and press OK — this build read no tap coordinate for it.',false);
+    ppFrame(true);
+  }
 }
 function ppSend(cmd){
   cmd = cmd || _v('pp-cmd');
