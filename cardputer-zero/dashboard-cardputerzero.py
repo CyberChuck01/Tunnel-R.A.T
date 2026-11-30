@@ -198,6 +198,18 @@ SECTIONS = {
         ("Send IR message", {"type": "prompt",
             "template": [str(VENV_PY), str(IR_CLI), "msg", "{text}"], "fields": ["text"]}),
     ],
+    "Cap RF": [
+        ("Cap apps installed", cmd("sh", "-c",
+            "for b in /usr/share/APPLaunch/bin/M5CardputerZero-Cap-CC1101-NFC "
+            "/usr/share/APPLaunch/bin/M5CardputerZero-Cap-CC1101-SubG-Chat "
+            "/usr/share/Cap-LoRa-1262/bin/Cap-LoRa-1262 "
+            "/usr/share/APPLaunch/bin/M5CardputerZero-Cap-LoRa-1262-GPS; do "
+            "[ -x \"$b\" ] && echo \"OK  $(basename $b)\" || echo \"--  $(basename $b)\"; done")),
+        ("Cap RF help", cmd("sh", "-c",
+            "echo 'NFC / Sub-GHz / LoRa / GPS run as full-screen apps on the LCD "
+            "(Cap RF menus), driving the M5 cap with its real pins. Attach the cap "
+            "first. These are interactive LCD apps and cannot run from the web.'")),
+    ],
 }
 
 CLI_WHITELIST = {

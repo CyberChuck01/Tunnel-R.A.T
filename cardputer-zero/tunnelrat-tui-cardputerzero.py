@@ -27,6 +27,13 @@ MEDIA_CLI    = INSTALL_DIR / f"tr-media-{DEVICE}.py"
 VOICE_CLI    = INSTALL_DIR / f"tr-voice-{DEVICE}.py"
 NFC_CLI      = INSTALL_DIR / f"tr-nfc-{DEVICE}.py"
 IR_CLI       = INSTALL_DIR / f"tr-ir-{DEVICE}.py"
+# M5Stack cap apps (full-screen LCD GUIs that drive the CC1101/NFC + LoRa caps)
+CAP_APPS = {
+    "nfc":  "/usr/share/APPLaunch/bin/M5CardputerZero-Cap-CC1101-NFC",
+    "subg": "/usr/share/APPLaunch/bin/M5CardputerZero-Cap-CC1101-SubG-Chat",
+    "lora": "/usr/share/Cap-LoRa-1262/bin/Cap-LoRa-1262",
+    "gps":  "/usr/share/APPLaunch/bin/M5CardputerZero-Cap-LoRa-1262-GPS",
+}
 
 BANNER = "TUNNEL R.A.T. · CardputerZero"
 
@@ -137,11 +144,21 @@ RAW_MENU = {
         ("mic test (rec+play)", ["__voice__", "rec"],   "__voice__"),
     ],
     "NFC": [
-        ("reader status",       ["__nfc__", "info"],  "__nfc__"),
-        ("read a tag",          ["__nfc__", "poll"],  "__nfc__"),
-        ("write text to tag",   ["__nfc__", "write"], "__nfc__"),
+        ("NFC reader (cap)",    ["__cap__", "nfc"],   "__cap__"),
+        ("reader status (USB)", ["__nfc__", "info"],  "__nfc__"),
+        ("read a tag (USB)",    ["__nfc__", "poll"],  "__nfc__"),
+        ("write text (USB)",    ["__nfc__", "write"], "__nfc__"),
         ("share my contact",    ["__nfc__", "share"], "__nfc__"),
         ("grab contact from tag", ["__nfc__", "grab"], "__nfc__"),
+    ],
+    "Sub-GHz": [
+        ("SubG chat (cap)",     ["__cap__", "subg"],  "__cap__"),
+    ],
+    "LoRa": [
+        ("LoRa (cap)",          ["__cap__", "lora"],  "__cap__"),
+    ],
+    "GPS": [
+        ("GPS (cap)",           ["__cap__", "gps"],   "__cap__"),
     ],
     "IR": [
         ("ir devices (info)",   ["__ir__", "info"],   "__ir__"),
@@ -201,6 +218,9 @@ def build_menu():
                     keep.append((label, argv))
             elif need == "__voice__":
                 if VOICE_CLI.exists():
+                    keep.append((label, argv))
+            elif need == "__cap__":
+                if Path(CAP_APPS.get(argv[1], "")).exists():
                     keep.append((label, argv))
             elif need == "__nfc__":
                 if NFC_CLI.exists():
@@ -297,6 +317,17 @@ def run_and_show(stdscr, label, argv):
         curses.endwin(); os.system("clear")
         os.system(f"sh -c '{VENV_PY} {VOICE_CLI} {sub}; "
                   f"printf \"\\n[enter to return] \"; read _'")
+        return
+    elif tok == "__cap__":
+        key = argv[1] if len(argv) > 1 else "nfc"
+        binp = CAP_APPS.get(key, "")
+        if not binp or not Path(binp).exists():
+            return pager(stdscr, "cap", "cap app not installed - needs the M5 cap package")
+        curses.endwin(); os.system("clear")
+        # M5 cap apps are full-screen LCD GUIs, run as root via the gpio sudoers
+        os.system(f'sudo -n "{binp}" "" 2>/tmp/tr-cap.log || '
+                  f'(printf "cap app exited (see /tmp/tr-cap.log)\\n[enter] "; read _)')
+        os.system("clear")
         return
     elif tok == "__nfc__":
         sub = argv[1] if len(argv) > 1 else "info"

@@ -629,6 +629,25 @@ NFCUDEV
     warn "no config.txt found - add gpio-ir overlays manually for IR."
   fi
 
+  # --- cap RF: wire M5's CC1101/NFC + LoRa/GPS cap apps into the TR menu ---
+  # The apps ship as M5 packages and run as root via the gpio-group sudoers;
+  # the TUI auto-shows each entry when its binary is present. Just ensure the
+  # user is in the gpio group so `sudo -n` works without a password.
+  usermod -aG gpio "$REAL_USER" 2>/dev/null || true
+  CAP_N=0
+  for b in /usr/share/APPLaunch/bin/M5CardputerZero-Cap-CC1101-NFC \
+           /usr/share/APPLaunch/bin/M5CardputerZero-Cap-CC1101-SubG-Chat \
+           /usr/share/Cap-LoRa-1262/bin/Cap-LoRa-1262 \
+           /usr/share/APPLaunch/bin/M5CardputerZero-Cap-LoRa-1262-GPS; do
+    [[ -x "$b" ]] && CAP_N=$((CAP_N+1))
+  done
+  if [[ $CAP_N -gt 0 ]]; then
+    log "Cap RF: ${CAP_N} M5 cap app(s) detected - NFC/SubG/LoRa/GPS wired into the menu."
+  else
+    warn "Cap RF: no M5 cap apps found. On the M5 CardputerZero image, install the"
+    warn "  m5cardputerzero-cap-* packages (Store or apt) to enable NFC/SubG/LoRa/GPS."
+  fi
+
   APPL=/usr/share/APPLaunch
   if [[ -d "$APPL/applications" ]]; then
     # --- CardputerZero: register Tunnel R.A.T. as an icon in M5's launcher ---
