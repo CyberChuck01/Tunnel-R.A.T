@@ -6533,9 +6533,33 @@ function radarDraw(){
     const x=cx+Math.cos(s.ang)*rad, y=cy+Math.sin(s.ang)*rad;
     let da=Math.abs(((s.ang-a+Math.PI*3)%(Math.PI*2))-Math.PI);
     const fresh=Math.max(0,1-da/0.9), base=s.t==='wifi'?'51,255,102':'58,160,255';
-    ctx.fillStyle='rgba('+base+','+(0.35+0.65*fresh)+')';
+    // resting dot
+    ctx.fillStyle='rgba('+base+','+(0.28+0.4*fresh)+')';
     ctx.beginPath(); ctx.arc(x,y,s.t==='wifi'?3.5:3,0,Math.PI*2); ctx.fill();
-    if(fresh>0.5){ ctx.strokeStyle='rgba('+base+',0.5)'; ctx.beginPath(); ctx.arc(x,y,6+6*(1-fresh),0,Math.PI*2); ctx.stroke(); }
+    // FLASH bright as the sweep pings it, and name it so you know which one
+    if(fresh>0.22){
+      // soft glow halo
+      const gg=ctx.createRadialGradient(x,y,0,x,y,16);
+      gg.addColorStop(0,'rgba('+base+','+(0.55*fresh)+')'); gg.addColorStop(1,'rgba('+base+',0)');
+      ctx.fillStyle=gg; ctx.beginPath(); ctx.arc(x,y,16,0,Math.PI*2); ctx.fill();
+      // bright white-hot core at the peak of the ping
+      ctx.fillStyle='rgba(255,255,255,'+(0.15+0.8*fresh)+')';
+      ctx.beginPath(); ctx.arc(x,y,2+3.5*fresh,0,Math.PI*2); ctx.fill();
+      // expanding ping ring
+      ctx.strokeStyle='rgba('+base+','+(0.7*fresh)+')'; ctx.lineWidth=1.5;
+      ctx.beginPath(); ctx.arc(x,y,6+18*(1-fresh),0,Math.PI*2); ctx.stroke();
+      // label (name + signal) while the beam is on it
+      if(fresh>0.4){
+        const lbl=(s.name||s.id).slice(0,24);
+        ctx.font='11px monospace'; ctx.textBaseline='middle';
+        const tw=ctx.measureText(lbl).width;
+        let lx=x+11; if(lx+tw>w-6) lx=x-11-tw;
+        ctx.fillStyle='rgba(0,0,0,'+(0.5*fresh)+')'; ctx.fillRect(lx-3,y-9,tw+6,18);
+        ctx.fillStyle='rgba(255,255,255,'+(0.4+0.6*fresh)+')'; ctx.fillText(lbl,lx,y-1);
+        ctx.font='9px monospace'; ctx.fillStyle='rgba('+base+','+(0.5+0.5*fresh)+')';
+        ctx.fillText((s.sig!=null?s.sig+'%':'BLE'),lx,y+10);
+      }
+    }
   });
   _radar.raf=requestAnimationFrame(radarDraw);
 }
