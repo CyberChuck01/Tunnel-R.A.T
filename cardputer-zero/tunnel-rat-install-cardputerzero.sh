@@ -704,6 +704,16 @@ RC
 fi
 
 # =============================================================================
+#  Tunnel R.A.T. OS branding (hostname, os-release, login banner)
+# =============================================================================
+if [[ -f "$SRCDIR/tr-os-brand-${DEVICE_NAME}.sh" ]]; then
+  install -m0755 "$SRCDIR/tr-os-brand-${DEVICE_NAME}.sh" "$INSTALL_DIR/tr-os-brand-${DEVICE_NAME}.sh"
+  bash "$INSTALL_DIR/tr-os-brand-${DEVICE_NAME}.sh" || warn "branding step reported an issue"
+else
+  warn "tr-os-brand-${DEVICE_NAME}.sh not found next to installer - skipping OS branding."
+fi
+
+# =============================================================================
 #  Done
 # =============================================================================
 IP_AP="${AP_ADDR}"
