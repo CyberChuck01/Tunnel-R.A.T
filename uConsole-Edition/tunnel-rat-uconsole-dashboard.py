@@ -1804,6 +1804,28 @@ def radar_scan():
             pass
     return jsonify({'ok': True, 'signals': out, 'ifaces': ifaces})
 
+@app.route('/api/radar/hunt')
+@require_api_key
+def radar_hunt():
+    """Targeted re-scan for one BSSID so the hunt meter gets a fresh signal
+    reading each poll — aim a directional antenna or walk, watch it climb."""
+    bssid = (request.args.get('bssid') or '').upper()
+    iface = request.args.get('iface') or ''
+    if not bssid:
+        return jsonify({'ok': False, 'error': 'no target'})
+    args = ['-t', '-f', 'BSSID,SIGNAL,CHAN,SSID', 'device', 'wifi', 'list', '--rescan', 'yes']
+    if iface:
+        args += ['ifname', iface]
+    rc, o, _ = _nm(args, timeout=12)
+    for line in o.splitlines():
+        p = _nm_split(line)
+        if len(p) >= 2 and p[0].upper() == bssid:
+            return jsonify({'ok': True, 'found': True,
+                            'signal': int(p[1]) if p[1].isdigit() else 0,
+                            'chan': p[2] if len(p) > 2 else '',
+                            'ssid': p[3] if len(p) > 3 else ''})
+    return jsonify({'ok': True, 'found': False, 'signal': 0})
+
 
 # ── WiFi Pineapple Pager ─────────────────────────────────────────────
 # The Pager's recon payload POSTs its JSON loot to /api/remote/pineapple
@@ -4755,6 +4777,22 @@ IP mappings on the LAN"><span class="icon">📋</span>ARP Table</button>
         <button class="tool-btn" style="margin:0;width:auto" onclick="radarPause()"><span class="icon">⏯</span><span id="radar-pausetxt">Pause</span></button>
       </div>
       <div id="radar-status" style="font-size:.7em;color:var(--dim);margin-bottom:8px">idle</div>
+      <div id="hunt-panel" style="display:none;margin:8px 0;padding:8px;border:1px solid #6a5210;background:#0a0700">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+          <span style="color:#ffcc33;font-size:.74em;letter-spacing:.08em">◎ HUNTING</span>
+          <button class="tool-btn" style="margin:0;width:auto;padding:2px 8px;font-size:.7em" onclick="radarHuntStop()">stop</button>
+        </div>
+        <div id="hunt-name" style="font-size:.74em;color:var(--sec);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">—</div>
+        <div style="height:16px;background:#200;border:1px solid var(--border);margin:6px 0;position:relative;overflow:hidden">
+          <div id="hunt-bar" style="height:100%;width:0%;background:linear-gradient(90deg,#33ff66,#ffcc33);transition:width .25s"></div>
+          <div id="hunt-peak" style="position:absolute;top:0;bottom:0;width:2px;background:#fff;left:0"></div>
+        </div>
+        <div style="display:flex;justify-content:space-between;font-size:.74em">
+          <span id="hunt-val" style="color:#33ff66">—</span>
+          <span id="hunt-trend" style="color:var(--dim)">—</span>
+        </div>
+        <div style="font-size:.63em;color:var(--dim);margin-top:4px">Aim a directional antenna or walk — watch it climb. ▲ warmer · ▼ colder · white line = peak</div>
+      </div>
       <div class="section-label">CONTACTS</div>
       <div id="radar-list" style="font-size:.68em;color:var(--dim);max-height:34vh;overflow:auto"></div>
     </div>
@@ -6495,7 +6533,8 @@ function radarRenderList(){
   const types=radarTypes();
   const rows=_radar.sig.filter(s=>types.includes(s.t)).sort((a,b)=>(b.sig||0)-(a.sig||0)).slice(0,40);
   el.innerHTML=rows.map(s=>{ const c=s.t==='wifi'?'#33ff66':'#3aa0ff'; const sig=s.sig!=null?(s.sig+'%'):'ble';
-    return '<div style="display:flex;gap:6px;padding:1px 0"><span style="color:'+c+'">●</span><span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+esc(s.name)+'</span><span style="color:var(--dim)">'+sig+'</span></div>';
+    const huntable=s.t==='wifi'; const on=_radar.hunt&&_radar.hunt.id===s.id;
+    return '<div '+(huntable?'onclick="radarHunt(\''+s.id+'\')"':'')+' title="'+(huntable?'Hunt this AP':'')+'" style="display:flex;gap:6px;padding:1px 0;'+(huntable?'cursor:pointer;':'')+(on?'background:#1a1400;':'')+'"><span style="color:'+c+'">'+(on?'◎':'●')+'</span><span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+esc(s.name)+'</span><span style="color:var(--dim)">'+sig+'</span></div>';
   }).join('') || '<div style="color:var(--dim)">no contacts</div>';
 }
 function radarKick(){
@@ -6531,6 +6570,7 @@ function radarDraw(){
     const sig=(s.sig!=null)?s.sig:45;
     const rad=R*(1-Math.min(100,Math.max(5,sig))/100)*0.9+8;
     const x=cx+Math.cos(s.ang)*rad, y=cy+Math.sin(s.ang)*rad;
+    s._x=x; s._y=y;
     let da=Math.abs(((s.ang-a+Math.PI*3)%(Math.PI*2))-Math.PI);
     const fresh=Math.max(0,1-da/0.9), base=s.t==='wifi'?'51,255,102':'58,160,255';
     // resting dot
@@ -6560,12 +6600,26 @@ function radarDraw(){
         ctx.fillText((s.sig!=null?s.sig+'%':'BLE'),lx,y+10);
       }
     }
+    // persistent marker + label on the hunted target
+    if(_radar.hunt && _radar.hunt.id===s.id){
+      ctx.strokeStyle='rgba(255,204,51,0.95)'; ctx.lineWidth=2;
+      ctx.beginPath(); ctx.arc(x,y,10,0,Math.PI*2); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(x-15,y); ctx.lineTo(x-7,y); ctx.moveTo(x+7,y); ctx.lineTo(x+15,y);
+      ctx.moveTo(x,y-15); ctx.lineTo(x,y-7); ctx.moveTo(x,y+7); ctx.lineTo(x,y+15); ctx.stroke();
+      const hl='◎ '+(s.name||s.id).slice(0,22);
+      ctx.font='11px monospace'; ctx.textBaseline='middle';
+      const tw=ctx.measureText(hl).width; let hx=x+15; if(hx+tw>w-6) hx=x-15-tw;
+      ctx.fillStyle='rgba(0,0,0,0.6)'; ctx.fillRect(hx-3,y-9,tw+6,16);
+      ctx.fillStyle='rgba(255,204,51,0.95)'; ctx.fillText(hl,hx,y);
+    }
   });
   _radar.raf=requestAnimationFrame(radarDraw);
 }
 function radarPause(){ _radar.paused=!_radar.paused; const t=document.getElementById('radar-pausetxt'); if(t)t.textContent=_radar.paused?'Resume':'Pause'; }
 function radarStart(){
   const stage=document.getElementById('radar-stage'); if(stage) stage.style.display='block';
+  const cv=document.getElementById('radar-canvas');
+  if(cv && !cv._huntBound){ cv._huntBound=true; cv.style.cursor='crosshair'; cv.addEventListener('click', radarCanvasClick); }
   if(!_radar.raf) radarDraw();
   radarKick();
   if(!_radar.poll) _radar.poll=setInterval(()=>{ if(!_radar.paused) radarKick(); }, 6000);
@@ -6574,6 +6628,54 @@ function radarStop(){
   const stage=document.getElementById('radar-stage'); if(stage) stage.style.display='none';
   if(_radar.raf){ cancelAnimationFrame(_radar.raf); _radar.raf=null; }
   if(_radar.poll){ clearInterval(_radar.poll); _radar.poll=null; }
+  radarHuntStop();
+}
+// ---- HUNT / direction-find: lock a target, watch its signal climb ----
+function radarHunt(id){
+  const s=_radar.seen[id]; if(!s) return;
+  _radar.hunt={id:id, name:s.name, bssid:s.id, iface:s['if']||'', peak:0, last:null};
+  const pnl=document.getElementById('hunt-panel'); if(pnl) pnl.style.display='block';
+  const nm=document.getElementById('hunt-name'); if(nm) nm.textContent=s.name+'  ['+s.id+']';
+  const pk=document.getElementById('hunt-peak'); if(pk) pk.style.left='0%';
+  const tr=document.getElementById('hunt-trend'); if(tr){ tr.textContent='locking…'; tr.style.color='var(--dim)'; }
+  radarRenderList();
+  radarHuntPoll();
+  if(_radar.huntTimer) clearInterval(_radar.huntTimer);
+  _radar.huntTimer=setInterval(radarHuntPoll, 2000);
+}
+function radarHuntPoll(){
+  const hunt=_radar.hunt; if(!hunt) return;
+  const q='/api/radar/hunt?bssid='+encodeURIComponent(hunt.bssid)+(hunt.iface?('&iface='+encodeURIComponent(hunt.iface)):'');
+  fetch(q,{headers:{'X-API-Key':TR_KEY}}).then(r=>r.json()).then(d=>{
+    if(!d.ok||!_radar.hunt) return;
+    const sig=d.found?d.signal:0;
+    const bar=document.getElementById('hunt-bar'); if(bar) bar.style.width=sig+'%';
+    const val=document.getElementById('hunt-val'); if(val) val.textContent=d.found?(sig+'% · ch '+(d.chan||'?')):'· lost ·';
+    const tr=document.getElementById('hunt-trend');
+    if(tr){
+      if(hunt.last==null){ tr.textContent='—'; tr.style.color='var(--dim)'; }
+      else if(sig>hunt.last+1){ tr.textContent='▲ WARMER'; tr.style.color='#33ff66'; }
+      else if(sig<hunt.last-1){ tr.textContent='▼ colder'; tr.style.color='#ff5544'; }
+      else { tr.textContent='● steady'; tr.style.color='#ffcc33'; }
+    }
+    if(sig>hunt.peak){ hunt.peak=sig; const pk=document.getElementById('hunt-peak'); if(pk) pk.style.left=sig+'%'; }
+    hunt.last=sig;
+    if(_radar.seen[hunt.id] && d.found){ _radar.seen[hunt.id].sig=sig; }
+  }).catch(()=>{});
+}
+function radarHuntStop(){
+  _radar.hunt=null;
+  if(_radar.huntTimer){ clearInterval(_radar.huntTimer); _radar.huntTimer=null; }
+  const p=document.getElementById('hunt-panel'); if(p) p.style.display='none';
+  radarRenderList();
+}
+function radarCanvasClick(e){
+  const cv=e.currentTarget, rect=cv.getBoundingClientRect();
+  const mx=e.clientX-rect.left, my=e.clientY-rect.top;
+  const types=radarTypes(); let best=null, bd=20;
+  _radar.sig.forEach(s=>{ if(s.t!=='wifi'||!types.includes(s.t)||s._x==null) return;
+    const d=Math.hypot(s._x-mx, s._y-my); if(d<bd){ bd=d; best=s; } });
+  if(best) radarHunt(best.id);
 }
 function apToggle(){
   const btn=document.getElementById('ap-toggle');
