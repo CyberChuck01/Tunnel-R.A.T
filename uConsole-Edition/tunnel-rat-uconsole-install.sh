@@ -305,8 +305,9 @@ _put() {  # _put <path-under-companions> <dest> <owner>
     warn "  companion missing from package: $1 (that button will not work)"
   fi
 }
-# /opt/tunnel-rat/  (shared helper lib + payloads)
+# /opt/tunnel-rat/  (shared helper lib + payloads + auto radio watcher)
 _put tr-lib.sh                      "${OPT_DIR}/tr-lib.sh"                 "$RUN_USER"
+_put tunnel-rat-radio.sh            "${OPT_DIR}/tunnel-rat-radio.sh"       "$RUN_USER"
 _put payloads/sightings-tracker.sh  "${PAYLOAD_DIR}/sightings-tracker.sh" "$RUN_USER"
 # ~/tunnel-rat-build/  (dashboard calls these as ~/tunnel-rat-build/*.sh)
 _put net-defense.sh                 "${BUILD_DIR}/net-defense.sh"          "$RUN_USER"
@@ -424,6 +425,34 @@ visudo -cf /etc/sudoers.d/tunnel-rat >/dev/null 2>&1 || die "sudoers syntax erro
 
 # PortaPack (Mayhem) serial control needs the dashboard user in 'dialout'
 usermod -aG dialout "$RUN_USER" 2>/dev/null || true
+
+# ---------------------------------------------------------------------
+# 11b. Auto radio-role service  (NanoPi-style dual-radio behaviour)
+#      No USB adapter -> wlan0 = Wi-Fi client. Adapter plugged in -> wlan0
+#      becomes the tunnel-rat AP and the adapter is uplink + scanning.
+# ---------------------------------------------------------------------
+if [[ -f "${OPT_DIR}/tunnel-rat-radio.sh" ]]; then
+  say "Installing auto radio-role watcher (tunnel-rat-radio.service)…"
+  chmod +x "${OPT_DIR}/tunnel-rat-radio.sh"
+  cat > /etc/systemd/system/tunnel-rat-radio.service <<EOF
+[Unit]
+Description=Tunnel R.A.T. auto radio role (wlan0 client, or AP when a USB Wi-Fi adapter is present)
+After=NetworkManager.service
+Wants=NetworkManager.service
+[Service]
+Environment=TR_AP_IFACE=${AP_IFACE}
+Environment=TR_AP_CON=tunnel-rat-ap
+ExecStart=${OPT_DIR}/tunnel-rat-radio.sh
+Restart=on-failure
+RestartSec=5
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable --now tunnel-rat-radio >/dev/null 2>&1 \
+    && say "  auto radio watcher running" \
+    || warn "  could not start tunnel-rat-radio (check: journalctl -u tunnel-rat-radio)"
+fi
 
 # ---------------------------------------------------------------------
 # 12. Dashboard systemd service  ->  tunnel-rat.service  (NanoPi parity)

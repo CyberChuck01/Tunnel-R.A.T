@@ -1737,6 +1737,25 @@ def wifi_ap_toggle():
         log('AP broadcast OFF')
         return jsonify({'ok': True, 'on': False, 'restored': prev})
 
+@app.route('/api/wifi/radio')
+@require_api_key
+def wifi_radio():
+    """Auto radio-role status: wlan0 stays a Wi-Fi client until a USB adapter is
+    plugged in, then wlan0 becomes the AP and the adapter is uplink + scanning."""
+    mode = _read_file('/opt/tunnel-rat/config/radio-mode.txt').strip() or 'unknown'
+    adapter = ''
+    try:
+        for dev in sorted(os.listdir('/sys/class/net')):
+            if dev == AP_IFACE:
+                continue
+            if os.path.exists(f'/sys/class/net/{dev}/phy80211') and (dev.startswith('wlan') or dev.startswith('wlx')):
+                adapter = dev
+                break
+    except Exception:
+        pass
+    return jsonify({'ok': True, 'mode': mode, 'adapter': adapter,
+                    'ap_iface': AP_IFACE, 'auto': _svc_active('tunnel-rat-radio')})
+
 
 # ── WiFi Pineapple Pager ─────────────────────────────────────────────
 # The Pager's recon payload POSTs its JSON loot to /api/remote/pineapple
@@ -4351,6 +4370,8 @@ GPS-tagged .txt sidecar."><span class="icon">⏺</span>Record IQ → FILES</butt
       <div id="wifi-msg" style="font-size:.72em;color:var(--dim);min-height:1.4em;margin-bottom:6px"></div>
       <div class="section-label">SAVED NETWORKS</div>
       <div id="wifi-saved" class="wlist"></div>
+      <div class="section-label">AUTO RADIO</div>
+      <div id="wifi-radio-mode" class="wbox" style="font-size:.7em">checking…</div>
       <div class="section-label">TUNNEL-RAT AP</div>
       <div id="wifi-ap" class="wbox">—</div>
       <div style="display:flex;gap:4px;margin-bottom:5px">
@@ -4872,7 +4893,7 @@ function switchTab(id, btn) {
   document.querySelectorAll('.tab-content').forEach(t=>t.classList.remove('active'));
   const lc = document.getElementById('left-'+id);
   if(lc) lc.classList.add('active');
-  if(id==='wifi'){ wifiStatus(); loadAdapters(); apRefreshState(); }
+  if(id==='wifi'){ wifiStatus(); loadAdapters(); apRefreshState(); radioMode(); }
   if(id==='anon') pgpEnsureLib();
   if(id==='pineapple'){ pagerRefresh(); loadPayloads(); }
   if(id==='files') loadFiles();
@@ -6373,6 +6394,21 @@ function apReflect(on){
 function apRefreshState(){
   fetch('/api/wifi/status',{headers:{'X-API-Key':TR_KEY}}).then(r=>r.json())
     .then(d=>{ if(d.ok && d.ap) apReflect(!!d.ap.active); }).catch(()=>{});
+}
+function radioMode(){
+  const el=document.getElementById('wifi-radio-mode'); if(!el) return;
+  fetch('/api/wifi/radio',{headers:{'X-API-Key':TR_KEY}}).then(r=>r.json()).then(d=>{
+    if(!d.ok){ el.textContent='—'; return; }
+    if(!d.auto){ el.innerHTML='<span style="color:var(--border)">auto-switch service off — AP is manual</span>'; return; }
+    const m=(d.mode||'').split(':')[0];
+    if(m==='ap'){
+      el.innerHTML='<span style="color:#33ff66">● AP MODE</span> — wlan0 broadcasting; uplink + scan on <b>'+esc(d.adapter||'adapter')+'</b>';
+    } else if(m==='client'){
+      el.innerHTML='<span style="color:#55aaff">○ CLIENT MODE</span> — wlan0 on Wi-Fi'+(d.adapter?(' · adapter '+esc(d.adapter)+' present'):'')+'. Plug a USB adapter to auto-switch to AP.';
+    } else {
+      el.textContent='starting…';
+    }
+  }).catch(()=>{ el.textContent='—'; });
 }
 function apToggle(){
   const btn=document.getElementById('ap-toggle');
