@@ -25,6 +25,8 @@ VENV_PY      = INSTALL_DIR / "venv" / "bin" / "python"
 COMMS_CLI    = INSTALL_DIR / f"tr-comms-{DEVICE}.py"
 MEDIA_CLI    = INSTALL_DIR / f"tr-media-{DEVICE}.py"
 VOICE_CLI    = INSTALL_DIR / f"tr-voice-{DEVICE}.py"
+NFC_CLI      = INSTALL_DIR / f"tr-nfc-{DEVICE}.py"
+IR_CLI       = INSTALL_DIR / f"tr-ir-{DEVICE}.py"
 
 BANNER = "TUNNEL R.A.T. · CardputerZero"
 
@@ -134,6 +136,21 @@ RAW_MENU = {
         ("play a clip",         ["__voice__", "play"],  "__voice__"),
         ("mic test (rec+play)", ["__voice__", "rec"],   "__voice__"),
     ],
+    "NFC": [
+        ("reader status",       ["__nfc__", "info"],  "__nfc__"),
+        ("read a tag",          ["__nfc__", "poll"],  "__nfc__"),
+        ("write text to tag",   ["__nfc__", "write"], "__nfc__"),
+        ("share my contact",    ["__nfc__", "share"], "__nfc__"),
+        ("grab contact from tag", ["__nfc__", "grab"], "__nfc__"),
+    ],
+    "IR": [
+        ("ir devices (info)",   ["__ir__", "info"],   "__ir__"),
+        ("learn a button",      ["__ir__", "learn"],  "__ir__"),
+        ("send a button",       ["__ir__", "send"],   "__ir__"),
+        ("saved captures",      ["__ir__", "list"],   "__ir__"),
+        ("send IR message",     ["__ir__", "msg"],    "__ir__"),
+        ("listen for IR",       ["__ir__", "listen"], "__ir__"),
+    ],
     "Wardriving": [
         ("kismet start",   ["systemctl", "start", "kismet"], "kismet"),
         ("kismet stop",    ["systemctl", "stop", "kismet"], "kismet"),
@@ -184,6 +201,12 @@ def build_menu():
                     keep.append((label, argv))
             elif need == "__voice__":
                 if VOICE_CLI.exists():
+                    keep.append((label, argv))
+            elif need == "__nfc__":
+                if NFC_CLI.exists():
+                    keep.append((label, argv))
+            elif need == "__ir__":
+                if IR_CLI.exists():
                     keep.append((label, argv))
             elif have(need):
                 keep.append((label, argv))
@@ -273,6 +296,22 @@ def run_and_show(stdscr, label, argv):
             return pager(stdscr, "voice", "voice engine missing - re-run installer")
         curses.endwin(); os.system("clear")
         os.system(f"sh -c '{VENV_PY} {VOICE_CLI} {sub}; "
+                  f"printf \"\\n[enter to return] \"; read _'")
+        return
+    elif tok == "__nfc__":
+        sub = argv[1] if len(argv) > 1 else "info"
+        if not NFC_CLI.exists():
+            return pager(stdscr, "nfc", "nfc engine missing - re-run installer")
+        curses.endwin(); os.system("clear")
+        os.system(f"sh -c '{VENV_PY} {NFC_CLI} {sub}; "
+                  f"printf \"\\n[enter to return] \"; read _'")
+        return
+    elif tok == "__ir__":
+        sub = argv[1] if len(argv) > 1 else "info"
+        if not IR_CLI.exists():
+            return pager(stdscr, "ir", "ir engine missing - re-run installer")
+        curses.endwin(); os.system("clear")
+        os.system(f"sh -c '{VENV_PY} {IR_CLI} {sub}; "
                   f"printf \"\\n[enter to return] \"; read _'")
         return
     elif tok == "__radarhelp__":

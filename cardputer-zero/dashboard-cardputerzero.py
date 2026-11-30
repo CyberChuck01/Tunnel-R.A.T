@@ -37,6 +37,9 @@ CONFIG_DIR   = INSTALL_DIR / "config"
 COMMS_DIR    = INSTALL_DIR / "comms"
 MEDIA_DIR    = INSTALL_DIR / "media"
 MEDIA_WRAP   = INSTALL_DIR / "tr-media.sh"   # drops root->user so audio hits PipeWire
+NFC_CLI      = INSTALL_DIR / f"tr-nfc-{DEVICE}.py"
+IR_CLI       = INSTALL_DIR / f"tr-ir-{DEVICE}.py"
+VENV_PY      = INSTALL_DIR / "venv" / "bin" / "python"
 AP_IFACE     = os.environ.get("TR_AP_IFACE", "wlan0")
 UPLINK_IFACE = os.environ.get("TR_UPLINK_IFACE", "wlan1")
 
@@ -107,6 +110,8 @@ def repo_script(name, *args):
 def cmd(*argv): return {"type": "cmd", "argv": list(argv)}
 def svc(action, unit): return {"type": "cmd", "argv": ["systemctl", action, unit]}
 def media(*a): return {"type": "cmd", "argv": [str(MEDIA_WRAP), *a]}
+def nfc(sub):  return {"type": "cmd", "argv": [str(VENV_PY), str(NFC_CLI), sub]}
+def ir(sub):   return {"type": "cmd", "argv": [str(VENV_PY), str(IR_CLI), sub]}
 
 SECTIONS = {
     "Offensive": [
@@ -174,6 +179,24 @@ SECTIONS = {
             "echo 'Push-to-talk: record+send and playback live on the LCD Voice "
             "menu (needs the vault unlocked). Clips are <=10s Opus, NaCl-encrypted; "
             "the dashboard only stores the opaque blob.'")),
+    ],
+    "NFC": [
+        ("Reader status",    nfc("info")),
+        ("Read a tag (15s)", nfc("poll")),
+        ("NFC help", cmd("sh", "-c",
+            "echo 'Tag read/write + tap-to-exchange-contact via the CC1101 & NFC "
+            "cap (ST25R3916). Share-my-contact and grab-from-tag live on the LCD "
+            "NFC menu (they use your unlocked vault).'")),
+    ],
+    "IR": [
+        ("IR devices",       ir("info")),
+        ("Saved captures",   ir("list")),
+        ("Learn a button (10s)", {"type": "prompt",
+            "template": [str(VENV_PY), str(IR_CLI), "learn", "{name}"], "fields": ["name"]}),
+        ("Send a button", {"type": "prompt",
+            "template": [str(VENV_PY), str(IR_CLI), "send", "{name}"], "fields": ["name"]}),
+        ("Send IR message", {"type": "prompt",
+            "template": [str(VENV_PY), str(IR_CLI), "msg", "{text}"], "fields": ["text"]}),
     ],
 }
 

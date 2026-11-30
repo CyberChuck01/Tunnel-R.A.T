@@ -578,6 +578,57 @@ RADEOF
   chown "$REAL_USER":"$REAL_USER" "$INSTALL_DIR/comms/voice-inbox.jsonl"
   log "Voice installed (encrypted push-to-talk, <=10s Opus clips)."
 
+  # --- nfc: tag read/write + tap-to-exchange-contact (PN532 / ACR122U) ---
+  apt-get install -y --no-install-recommends libusb-1.0-0 >/dev/null 2>&1 || true
+  "$INSTALL_DIR/venv/bin/pip" install --quiet nfcpy ndeflib pyusb >/dev/null 2>&1 \
+    && log "NFC deps (nfcpy + ndeflib + pyusb) installed." \
+    || warn "NFC deps failed (pip offline?) - NFC menu will warn until fixed."
+  if [[ -f "$SRCDIR/tr-nfc-${DEVICE_NAME}.py" ]]; then
+    install -m0755 "$SRCDIR/tr-nfc-${DEVICE_NAME}.py" "$INSTALL_DIR/tr-nfc-${DEVICE_NAME}.py"
+    chown "$REAL_USER":"$REAL_USER" "$INSTALL_DIR/tr-nfc-${DEVICE_NAME}.py" 2>/dev/null || true
+  else
+    warn "tr-nfc-${DEVICE_NAME}.py not found next to installer - NFC menu inert."
+  fi
+  # the kernel grabs an ACR122U via pn533/nfc; free it so nfcpy can claim it
+  cat >/etc/modprobe.d/tunnel-rat-nfc.conf <<'NFCBL'
+blacklist pn533
+blacklist pn533_usb
+blacklist nfc
+NFCBL
+  # udev: let the plugdev group open the readers without root
+  cat >/etc/udev/rules.d/99-tunnel-rat-nfc.rules <<'NFCUDEV'
+# ACR122U
+SUBSYSTEM=="usb", ATTRS{idVendor}=="072f", ATTRS{idProduct}=="2200", GROUP="plugdev", MODE="0660"
+# PN532 (NXP / common USB-UART bridges)
+SUBSYSTEM=="usb", ATTRS{idVendor}=="04e6", GROUP="plugdev", MODE="0660"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="10c4", GROUP="plugdev", MODE="0660"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", GROUP="plugdev", MODE="0660"
+NFCUDEV
+  udevadm control --reload-rules 2>/dev/null || true
+  log "NFC installed (reader support; blacklist+udev applied, reboot to free an ACR122U)."
+
+  # --- ir: onboard IR (TX GPIO12 / RX GPIO13) - learn/replay + messaging ---
+  apt-get install -y --no-install-recommends v4l-utils ir-keytable >/dev/null 2>&1 \
+    && log "IR deps (v4l-utils / ir-ctl) installed." \
+    || warn "IR deps failed (apt offline?) - IR menu will warn until fixed."
+  if [[ -f "$SRCDIR/tr-ir-${DEVICE_NAME}.py" ]]; then
+    install -m0755 "$SRCDIR/tr-ir-${DEVICE_NAME}.py" "$INSTALL_DIR/tr-ir-${DEVICE_NAME}.py"
+    chown "$REAL_USER":"$REAL_USER" "$INSTALL_DIR/tr-ir-${DEVICE_NAME}.py" 2>/dev/null || true
+  else
+    warn "tr-ir-${DEVICE_NAME}.py not found next to installer - IR menu inert."
+  fi
+  install -d -o "$REAL_USER" -g "$REAL_USER" "$INSTALL_DIR/ir"
+  # enable the gpio-ir overlays (RX=GPIO13, TX=GPIO12); takes effect on reboot
+  IRCFG=/boot/firmware/config.txt; [[ -f "$IRCFG" ]] || IRCFG=/boot/config.txt
+  if [[ -f "$IRCFG" ]]; then
+    cp "$IRCFG" "$IRCFG.trbak.$(date +%s)" 2>/dev/null || true
+    grep -q '^dtoverlay=gpio-ir,gpio_pin=13' "$IRCFG" || echo 'dtoverlay=gpio-ir,gpio_pin=13' >> "$IRCFG"
+    grep -q '^dtoverlay=gpio-ir-tx,gpio_pin=12' "$IRCFG" || echo 'dtoverlay=gpio-ir-tx,gpio_pin=12' >> "$IRCFG"
+    log "IR overlays added to ${IRCFG} (reboot to create /dev/lirc*)."
+  else
+    warn "no config.txt found - add gpio-ir overlays manually for IR."
+  fi
+
   APPL=/usr/share/APPLaunch
   if [[ -d "$APPL/applications" ]]; then
     # --- CardputerZero: register Tunnel R.A.T. as an icon in M5's launcher ---
