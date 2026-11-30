@@ -1756,6 +1756,54 @@ def wifi_radio():
     return jsonify({'ok': True, 'mode': mode, 'adapter': adapter,
                     'ap_iface': AP_IFACE, 'auto': _svc_active('tunnel-rat-radio')})
 
+@app.route('/api/radar/scan')
+@require_api_key
+def radar_scan():
+    """Aggregate nearby signals across every adapter for the radar sweep:
+    Wi-Fi APs (all wireless interfaces) + BLE devices. ?types=wifi,ble filters."""
+    types = set((request.args.get('types') or 'wifi,ble').split(','))
+    out = []
+    ifaces = []
+    try:
+        for dev in sorted(os.listdir('/sys/class/net')):
+            if os.path.exists(f'/sys/class/net/{dev}/phy80211'):
+                ifaces.append(dev)
+    except Exception:
+        pass
+    if 'wifi' in types:
+        seen = set()
+        for iface in (ifaces or ['']):
+            args = ['-t', '-f', 'BSSID,SSID,SIGNAL,CHAN', 'device', 'wifi', 'list', '--rescan', 'no']
+            if iface:
+                args += ['ifname', iface]
+            rc, o, _ = _nm(args)
+            for line in o.splitlines():
+                p = _nm_split(line)
+                if len(p) < 4 or not p[0] or p[0] in seen:
+                    continue
+                seen.add(p[0])
+                out.append({'t': 'wifi', 'id': p[0], 'name': p[1] or '(hidden)',
+                            'sig': int(p[2]) if p[2].isdigit() else 30,
+                            'ch': p[3], 'if': iface})
+    if 'ble' in types:
+        try:
+            subprocess.Popen(['bluetoothctl', '--timeout', '6', 'scan', 'on'],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+        try:
+            r = subprocess.run(['bluetoothctl', 'devices'],
+                               capture_output=True, text=True, timeout=5)
+            for line in r.stdout.splitlines():
+                m = re.match(r'Device ([0-9A-Fa-f:]{17})\s+(.*)', line)
+                if not m:
+                    continue
+                mac = m.group(1).upper(); name = (m.group(2) or '').strip()
+                out.append({'t': 'ble', 'id': mac, 'name': name or mac, 'sig': None})
+        except Exception:
+            pass
+    return jsonify({'ok': True, 'signals': out, 'ifaces': ifaces})
+
 
 # ── WiFi Pineapple Pager ─────────────────────────────────────────────
 # The Pager's recon payload POSTs its JSON loot to /api/remote/pineapple
@@ -3910,6 +3958,7 @@ html,body{max-width:100%;overflow-x:hidden}
   <button class="tab-btn" onclick="switchTab('wifi',this)">📶 WIFI</button>
   <button class="tab-btn" onclick="switchTab('pineapple',this)">🍍 PINEAPPLE</button>
   <button class="tab-btn" onclick="switchTab('stingray',this)">📡 STINGRAY</button>
+  <button class="tab-btn" onclick="switchTab('radar',this)">🛰 RADAR</button>
   <button class="tab-btn" onclick="switchTab('cli',this)" style="margin-left:auto">▶ CLI</button>
   <button class="tab-btn" onclick="switchTab('files',this)">📁 FILES</button>
   <button class="tab-btn" onclick="switchTab('log',this)">📋 LOG</button>
@@ -4694,10 +4743,29 @@ IP mappings on the LAN"><span class="icon">📋</span>ARP Table</button>
       <textarea id="pgp-out" class="term" style="width:100%;height:120px;margin-top:6px" placeholder="Result" readonly></textarea>
     </div>
 
+    <div class="tab-content" id="left-radar">
+      <div class="panel-title">RADAR — all adapters</div>
+      <div style="font-size:.72em;color:var(--dim);margin-bottom:10px">One sweep over every nearby signal your radios can see. Toggle sources; a blip closer to center = stronger signal.</div>
+      <div class="section-label">SIGNALS</div>
+      <label style="display:flex;align-items:center;gap:6px;font-size:.8em;margin-bottom:5px;cursor:pointer"><input type="checkbox" id="rt-wifi" checked onchange="radarKick()"> <span style="color:#33ff66">● Wi-Fi</span> <span id="rc-wifi" style="color:var(--dim);margin-left:auto">0</span></label>
+      <label style="display:flex;align-items:center;gap:6px;font-size:.8em;margin-bottom:5px;cursor:pointer"><input type="checkbox" id="rt-ble" onchange="radarKick()"> <span style="color:#3aa0ff">● BLE</span> <span id="rc-ble" style="color:var(--dim);margin-left:auto">0</span></label>
+      <div class="section-label">SWEEP</div>
+      <div style="display:flex;gap:4px;margin-bottom:6px">
+        <button class="tool-btn" style="margin:0;width:auto" onclick="radarKick()"><span class="icon">🔄</span>Rescan</button>
+        <button class="tool-btn" style="margin:0;width:auto" onclick="radarPause()"><span class="icon">⏯</span><span id="radar-pausetxt">Pause</span></button>
+      </div>
+      <div id="radar-status" style="font-size:.7em;color:var(--dim);margin-bottom:8px">idle</div>
+      <div class="section-label">CONTACTS</div>
+      <div id="radar-list" style="font-size:.68em;color:var(--dim);max-height:34vh;overflow:auto"></div>
+    </div>
+
   </div><!-- /left -->
 
   <!-- CENTER -->
-  <div id="center">
+  <div id="center" style="position:relative">
+    <div id="radar-stage" style="display:none;position:absolute;inset:0;background:radial-gradient(circle at center,#041007,#000);z-index:5">
+      <canvas id="radar-canvas" style="width:100%;height:100%;display:block"></canvas>
+    </div>
     <div id="rat-zone">
       <!-- Live network data feed replaces SVG -->
       <div id="live-feed" style="width:100%;height:100%;font-family:monospace;font-size:.78em;display:flex;flex-direction:column">
@@ -4902,6 +4970,7 @@ function switchTab(id, btn) {
   if(id==='portapack') ppStatus();
   if(id==='flipper') fzStatus();
   if(id==='stingray') srInit(); else srStop();
+  if(id==='radar') radarStart(); else radarStop();
   // Widen the left column for the terminal so it's full-width; normal otherwise.
   const main=document.getElementById('main');
   if(main){ if(id==='terminal'||id==='stingray') main.classList.add('term-wide'); else main.classList.remove('term-wide'); }
@@ -6409,6 +6478,78 @@ function radioMode(){
       el.textContent='starting…';
     }
   }).catch(()=>{ el.textContent='—'; });
+}
+
+// ---- RADAR — one sweep over every adapter's signals ----
+let _radar={raf:null,poll:null,ang:0,paused:false,seen:{},sig:[]};
+function radarTypes(){ let t=[]; const w=document.getElementById('rt-wifi'),b=document.getElementById('rt-ble');
+  if(w&&w.checked)t.push('wifi'); if(b&&b.checked)t.push('ble'); return t; }
+function radarAngle(id){ let h=0; for(let i=0;i<id.length;i++){h=(h*31+id.charCodeAt(i))>>>0;} return (h%3600)/3600*Math.PI*2; }
+function radarCounts(){
+  const w=_radar.sig.filter(s=>s.t==='wifi').length, b=_radar.sig.filter(s=>s.t==='ble').length;
+  const ew=document.getElementById('rc-wifi'), eb=document.getElementById('rc-ble');
+  if(ew)ew.textContent=w; if(eb)eb.textContent=b;
+}
+function radarRenderList(){
+  const el=document.getElementById('radar-list'); if(!el) return;
+  const types=radarTypes();
+  const rows=_radar.sig.filter(s=>types.includes(s.t)).sort((a,b)=>(b.sig||0)-(a.sig||0)).slice(0,40);
+  el.innerHTML=rows.map(s=>{ const c=s.t==='wifi'?'#33ff66':'#3aa0ff'; const sig=s.sig!=null?(s.sig+'%'):'ble';
+    return '<div style="display:flex;gap:6px;padding:1px 0"><span style="color:'+c+'">●</span><span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+esc(s.name)+'</span><span style="color:var(--dim)">'+sig+'</span></div>';
+  }).join('') || '<div style="color:var(--dim)">no contacts</div>';
+}
+function radarKick(){
+  const types=radarTypes(), st=document.getElementById('radar-status');
+  if(!types.length){ _radar.seen={}; _radar.sig=[]; radarCounts(); radarRenderList(); if(st)st.textContent='no sources selected'; return; }
+  if(st)st.textContent='scanning '+types.join('+')+'…';
+  fetch('/api/radar/scan?types='+types.join(','),{headers:{'X-API-Key':TR_KEY}}).then(r=>r.json()).then(d=>{
+    if(!d.ok){ if(st)st.textContent='scan failed'; return; }
+    const now=Date.now();
+    (d.signals||[]).forEach(s=>{ s.ang=radarAngle(s.id); s.seen=now; _radar.seen[s.id]=s; });
+    _radar.sig=Object.values(_radar.seen).filter(s=>now-s.seen<30000);
+    radarCounts(); radarRenderList();
+    if(st)st.textContent=_radar.sig.length+' contacts · '+new Date().toLocaleTimeString();
+  }).catch(()=>{ if(st)st.textContent='scan error'; });
+}
+function radarDraw(){
+  const cv=document.getElementById('radar-canvas'); if(!cv){ _radar.raf=null; return; }
+  const dpr=window.devicePixelRatio||1, w=cv.clientWidth, h=cv.clientHeight;
+  if(cv.width!==Math.round(w*dpr)||cv.height!==Math.round(h*dpr)){ cv.width=Math.round(w*dpr); cv.height=Math.round(h*dpr); }
+  const ctx=cv.getContext('2d'); ctx.setTransform(dpr,0,0,dpr,0,0); ctx.clearRect(0,0,w,h);
+  const cx=w/2, cy=h/2, R=Math.min(w,h)/2-16;
+  ctx.strokeStyle='rgba(51,255,102,0.16)'; ctx.lineWidth=1;
+  for(let i=1;i<=4;i++){ ctx.beginPath(); ctx.arc(cx,cy,R*i/4,0,Math.PI*2); ctx.stroke(); }
+  ctx.beginPath(); ctx.moveTo(cx-R,cy); ctx.lineTo(cx+R,cy); ctx.moveTo(cx,cy-R); ctx.lineTo(cx,cy+R); ctx.stroke();
+  if(!_radar.paused) _radar.ang=(_radar.ang+0.03)%(Math.PI*2);
+  const a=_radar.ang, g=ctx.createRadialGradient(cx,cy,0,cx,cy,R);
+  g.addColorStop(0,'rgba(51,255,102,0.33)'); g.addColorStop(1,'rgba(51,255,102,0)');
+  ctx.save(); ctx.beginPath(); ctx.moveTo(cx,cy); ctx.arc(cx,cy,R,a-0.38,a); ctx.closePath(); ctx.fillStyle=g; ctx.fill(); ctx.restore();
+  ctx.strokeStyle='rgba(51,255,102,0.6)'; ctx.beginPath(); ctx.moveTo(cx,cy); ctx.lineTo(cx+Math.cos(a)*R,cy+Math.sin(a)*R); ctx.stroke();
+  const types=radarTypes();
+  _radar.sig.forEach(s=>{
+    if(!types.includes(s.t)) return;
+    const sig=(s.sig!=null)?s.sig:45;
+    const rad=R*(1-Math.min(100,Math.max(5,sig))/100)*0.9+8;
+    const x=cx+Math.cos(s.ang)*rad, y=cy+Math.sin(s.ang)*rad;
+    let da=Math.abs(((s.ang-a+Math.PI*3)%(Math.PI*2))-Math.PI);
+    const fresh=Math.max(0,1-da/0.9), base=s.t==='wifi'?'51,255,102':'58,160,255';
+    ctx.fillStyle='rgba('+base+','+(0.35+0.65*fresh)+')';
+    ctx.beginPath(); ctx.arc(x,y,s.t==='wifi'?3.5:3,0,Math.PI*2); ctx.fill();
+    if(fresh>0.5){ ctx.strokeStyle='rgba('+base+',0.5)'; ctx.beginPath(); ctx.arc(x,y,6+6*(1-fresh),0,Math.PI*2); ctx.stroke(); }
+  });
+  _radar.raf=requestAnimationFrame(radarDraw);
+}
+function radarPause(){ _radar.paused=!_radar.paused; const t=document.getElementById('radar-pausetxt'); if(t)t.textContent=_radar.paused?'Resume':'Pause'; }
+function radarStart(){
+  const stage=document.getElementById('radar-stage'); if(stage) stage.style.display='block';
+  if(!_radar.raf) radarDraw();
+  radarKick();
+  if(!_radar.poll) _radar.poll=setInterval(()=>{ if(!_radar.paused) radarKick(); }, 6000);
+}
+function radarStop(){
+  const stage=document.getElementById('radar-stage'); if(stage) stage.style.display='none';
+  if(_radar.raf){ cancelAnimationFrame(_radar.raf); _radar.raf=null; }
+  if(_radar.poll){ clearInterval(_radar.poll); _radar.poll=null; }
 }
 function apToggle(){
   const btn=document.getElementById('ap-toggle');
