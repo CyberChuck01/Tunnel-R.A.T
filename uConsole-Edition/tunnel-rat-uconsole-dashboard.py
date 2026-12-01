@@ -6659,10 +6659,10 @@ function radarRenderList(){
     const safe=_radar.safe.has(s.id);
     const cnt=s.count||1;
     const idj=s.id.replace(/'/g,'');
-    return '<div style="display:flex;gap:6px;align-items:center;padding:1px 0;'+(on?'background:#1a1400;':'')+'">'
-      +'<span title="'+(safe?'safe — tap to unmark':'unknown — tap to mark safe')+'" onclick="radarSafeToggle(\''+idj+'\')" style="cursor:pointer;color:'+(safe?'#33ff66':'#ffae33')+'">'+(safe?'🔒':'⚠')+'</span>'
-      +'<span onclick="radarHunt(\''+idj+'\')" title="Hunt this device" style="cursor:pointer;color:'+c+'">'+(on?'◎':'●')+'</span>'
-      +'<span onclick="radarHunt(\''+idj+'\')" style="flex:1;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap'+(safe?'':';color:#ffd9a0')+'">'+esc(s.name)+'</span>'
+    return '<div onclick="radarHunt(\''+idj+'\')" title="Tap to hunt this device" style="display:flex;gap:6px;align-items:center;padding:6px 2px;cursor:pointer;border-bottom:1px solid rgba(255,255,255,0.05);'+(on?'background:#1a1400;':'')+'">'
+      +'<span title="'+(safe?'safe — tap to unmark':'unknown — tap to mark safe')+'" onclick="event.stopPropagation();radarSafeToggle(\''+idj+'\')" style="cursor:pointer;padding:2px 6px;color:'+(safe?'#33ff66':'#ffae33')+'">'+(safe?'🔒':'⚠')+'</span>'
+      +'<span style="color:'+c+'">'+(on?'◎':'●')+'</span>'
+      +'<span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap'+(safe?'':';color:#ffd9a0')+'">'+esc(s.name)+'</span>'
       +'<span style="color:var(--dim)" title="times detected this session">×'+cnt+'</span>'
       +'<span style="color:var(--dim);min-width:34px;text-align:right">'+sig+'</span>'
       +'</div>';
