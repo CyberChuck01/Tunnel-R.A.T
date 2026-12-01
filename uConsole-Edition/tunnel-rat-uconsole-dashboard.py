@@ -5,6 +5,9 @@
 # tunnel-rat-uconsole installer + systemd service.
 """
 Tunnel R.A.T. Dashboard v19
++ RADAR faster lock-on: sweep refresh 6s -> 3s, and the hunt meter now re-polls
+  the instant each reading returns (self-paced, ~sub-2s) instead of a fixed 2s
+  wait; an in-flight guard keeps scans from stacking.
 + RADAR counter-surveillance: BLE devices are now huntable too (RSSI meter +
   Geiger audio, same as Wi-Fi). Safe-list — tap 🔒 to mark an AP/MAC known-good
   (/opt/tunnel-rat/config/safe-devices.txt); anything not on it rings amber as
@@ -6691,6 +6694,8 @@ function radarSafeToggle(id){
 function radarKick(){
   const types=radarTypes(), st=document.getElementById('radar-status');
   if(!types.length){ _radar.seen={}; _radar.sig=[]; radarCounts(); radarRenderList(); if(st)st.textContent='no sources selected'; return; }
+  if(_radar.busy) return;              // don't stack scans — let the last one finish
+  _radar.busy=true;
   if(st)st.textContent='scanning '+types.join('+')+'…';
   fetch('/api/radar/scan?types='+types.join(','),{headers:{'X-API-Key':TR_KEY}}).then(r=>r.json()).then(d=>{
     if(!d.ok){ if(st)st.textContent='scan failed'; return; }
@@ -6699,7 +6704,7 @@ function radarKick(){
     _radar.sig=Object.values(_radar.seen).filter(s=>now-s.seen<30000);
     radarCounts(); radarRenderList(); radarWatch();
     if(st)st.textContent=_radar.sig.length+' contacts · '+new Date().toLocaleTimeString();
-  }).catch(()=>{ if(st)st.textContent='scan error'; });
+  }).catch(()=>{ if(st)st.textContent='scan error'; }).finally(()=>{ _radar.busy=false; });
 }
 function radarDraw(){
   const cv=document.getElementById('radar-canvas'); if(!cv){ _radar.raf=null; return; }
@@ -6779,7 +6784,7 @@ function radarStart(){
   if(!_radar.raf) radarDraw();
   radarKick();
   radarSafeLoad();
-  if(!_radar.poll) _radar.poll=setInterval(()=>{ if(!_radar.paused) radarKick(); }, 6000);
+  if(!_radar.poll) _radar.poll=setInterval(()=>{ if(!_radar.paused) radarKick(); }, 3000);
 }
 function radarStop(){
   const stage=document.getElementById('radar-stage'); if(stage) stage.style.display='none';
@@ -6833,9 +6838,8 @@ function radarHunt(id){
   const tr=document.getElementById('hunt-trend'); if(tr){ tr.textContent='locking…'; tr.style.color='var(--dim)'; }
   radarRenderList();
   _geiger.sig=0; geigerStart();
-  radarHuntPoll();
-  if(_radar.huntTimer) clearInterval(_radar.huntTimer);
-  _radar.huntTimer=setInterval(radarHuntPoll, 2000);
+  if(_radar.huntTimer){ clearTimeout(_radar.huntTimer); _radar.huntTimer=null; }
+  radarHuntPoll();   // self-schedules the next poll as fast as each reading returns
 }
 function radarHuntPoll(){
   const hunt=_radar.hunt; if(!hunt) return;
@@ -6858,12 +6862,12 @@ function radarHuntPoll(){
     if(sig>hunt.peak){ hunt.peak=sig; const pk=document.getElementById('hunt-peak'); if(pk) pk.style.left=sig+'%'; }
     hunt.last=sig;
     if(_radar.seen[hunt.id] && d.found){ _radar.seen[hunt.id].sig=sig; }
-  }).catch(()=>{});
+  }).catch(()=>{}).finally(()=>{ if(_radar.hunt){ _radar.huntTimer=setTimeout(radarHuntPoll, 700); } });
 }
 function radarHuntStop(){
   _radar.hunt=null;
   geigerStop();
-  if(_radar.huntTimer){ clearInterval(_radar.huntTimer); _radar.huntTimer=null; }
+  if(_radar.huntTimer){ clearTimeout(_radar.huntTimer); _radar.huntTimer=null; }
   const p=document.getElementById('hunt-panel'); if(p) p.style.display='none';
   radarRenderList();
 }
