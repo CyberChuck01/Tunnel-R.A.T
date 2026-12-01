@@ -104,6 +104,9 @@ autologin-session=tunnelrat
 EOF
 echo "[ok] LightDM will auto-log into the Tunnel R.A.T. session"
 
+# keep a copy at a known path so --revert is always available
+install -m0755 "$0" "$INSTALL_DIR/tr-os-kiosk-${DEV}.sh" 2>/dev/null || true
+
 echo
 echo "[done] Phase 1 applied. Reboot to boot into Tunnel R.A.T. OS:"
 echo "         sudo reboot"
