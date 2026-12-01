@@ -5,6 +5,8 @@
 # tunnel-rat-uconsole installer + systemd service.
 """
 Tunnel R.A.T. Dashboard v19
++ RADAR hunt mode: Geiger-counter audio — click pace (and pitch) rise as the
+  locked target's signal climbs; 🔊/🔇 toggle in the hunt panel (Web Audio).
 + Flipper link channel now also answers the Tunnel R.A.T. Control app (JSON):
   the firmware controller renders the dashboard tool tree (tr_config.py),
   pops the keyboard / confirm, and the delete gesture. Same /dev/flipper-link
@@ -4780,7 +4782,10 @@ IP mappings on the LAN"><span class="icon">📋</span>ARP Table</button>
       <div id="hunt-panel" style="display:none;margin:8px 0;padding:8px;border:1px solid #6a5210;background:#0a0700">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
           <span style="color:#ffcc33;font-size:.74em;letter-spacing:.08em">◎ HUNTING</span>
-          <button class="tool-btn" style="margin:0;width:auto;padding:2px 8px;font-size:.7em" onclick="radarHuntStop()">stop</button>
+          <span style="display:flex;gap:6px;align-items:center">
+            <button id="hunt-mute" class="tool-btn" style="margin:0;width:auto;padding:2px 8px;font-size:.7em" title="mute ticks" onclick="geigerToggle()">🔊</button>
+            <button class="tool-btn" style="margin:0;width:auto;padding:2px 8px;font-size:.7em" onclick="radarHuntStop()">stop</button>
+          </span>
         </div>
         <div id="hunt-name" style="font-size:.74em;color:var(--sec);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">—</div>
         <div style="height:16px;background:#200;border:1px solid var(--border);margin:6px 0;position:relative;overflow:hidden">
@@ -4791,7 +4796,7 @@ IP mappings on the LAN"><span class="icon">📋</span>ARP Table</button>
           <span id="hunt-val" style="color:#33ff66">—</span>
           <span id="hunt-trend" style="color:var(--dim)">—</span>
         </div>
-        <div style="font-size:.63em;color:var(--dim);margin-top:4px">Aim a directional antenna or walk — watch it climb. ▲ warmer · ▼ colder · white line = peak</div>
+        <div style="font-size:.63em;color:var(--dim);margin-top:4px">Aim a directional antenna or walk — watch it climb. ▲ warmer · ▼ colder · white line = peak · 🔊 ticks quicken as you close in</div>
       </div>
       <div class="section-label">CONTACTS</div>
       <div id="radar-list" style="font-size:.68em;color:var(--dim);max-height:34vh;overflow:auto"></div>
@@ -6630,6 +6635,42 @@ function radarStop(){
   if(_radar.poll){ clearInterval(_radar.poll); _radar.poll=null; }
   radarHuntStop();
 }
+// ---- Geiger audio: click pace + pitch rise as the hunted signal climbs ----
+let _geiger={ctx:null,on:true,sig:0,timer:null,running:false};
+function geigerCtx(){
+  if(!_geiger.ctx){ try{ _geiger.ctx=new (window.AudioContext||window.webkitAudioContext)(); }catch(e){ return null; } }
+  if(_geiger.ctx && _geiger.ctx.state==='suspended'){ try{ _geiger.ctx.resume(); }catch(e){} }
+  return _geiger.ctx;
+}
+function geigerClick(){
+  const ctx=geigerCtx(); if(!ctx) return;
+  const t=ctx.currentTime;
+  const o=ctx.createOscillator(), g=ctx.createGain();
+  o.type='square';
+  o.frequency.value=620+_geiger.sig*12;              // ~620 Hz (far) -> ~1820 Hz (close)
+  g.gain.setValueAtTime(0.0001,t);
+  g.gain.exponentialRampToValueAtTime(0.32,t+0.001); // sharp attack
+  g.gain.exponentialRampToValueAtTime(0.0001,t+0.012);// crisp click decay
+  o.connect(g).connect(ctx.destination);
+  o.start(t); o.stop(t+0.02);
+}
+function geigerInterval(){
+  const s=Math.max(0,Math.min(100,_geiger.sig))/100;
+  return Math.round(1100-(1100-55)*Math.pow(s,1.6)); // 1100ms slow -> ~55ms near-solid
+}
+function geigerTick(){
+  if(!_geiger.running) return;
+  if(_geiger.on && _geiger.sig>0) geigerClick();
+  _geiger.timer=setTimeout(geigerTick, _geiger.on?geigerInterval():400);
+}
+function geigerStart(){ if(_geiger.running) return; _geiger.running=true; geigerCtx(); geigerTick(); }
+function geigerStop(){ _geiger.running=false; if(_geiger.timer){ clearTimeout(_geiger.timer); _geiger.timer=null; } }
+function geigerToggle(){
+  _geiger.on=!_geiger.on;
+  const b=document.getElementById('hunt-mute');
+  if(b){ b.textContent=_geiger.on?'🔊':'🔇'; b.title=_geiger.on?'mute ticks':'unmute ticks'; }
+  if(_geiger.on) geigerCtx();
+}
 // ---- HUNT / direction-find: lock a target, watch its signal climb ----
 function radarHunt(id){
   const s=_radar.seen[id]; if(!s) return;
@@ -6639,6 +6680,7 @@ function radarHunt(id){
   const pk=document.getElementById('hunt-peak'); if(pk) pk.style.left='0%';
   const tr=document.getElementById('hunt-trend'); if(tr){ tr.textContent='locking…'; tr.style.color='var(--dim)'; }
   radarRenderList();
+  _geiger.sig=0; geigerStart();
   radarHuntPoll();
   if(_radar.huntTimer) clearInterval(_radar.huntTimer);
   _radar.huntTimer=setInterval(radarHuntPoll, 2000);
@@ -6649,6 +6691,7 @@ function radarHuntPoll(){
   fetch(q,{headers:{'X-API-Key':TR_KEY}}).then(r=>r.json()).then(d=>{
     if(!d.ok||!_radar.hunt) return;
     const sig=d.found?d.signal:0;
+    _geiger.sig=sig;
     const bar=document.getElementById('hunt-bar'); if(bar) bar.style.width=sig+'%';
     const val=document.getElementById('hunt-val'); if(val) val.textContent=d.found?(sig+'% · ch '+(d.chan||'?')):'· lost ·';
     const tr=document.getElementById('hunt-trend');
@@ -6665,6 +6708,7 @@ function radarHuntPoll(){
 }
 function radarHuntStop(){
   _radar.hunt=null;
+  geigerStop();
   if(_radar.huntTimer){ clearInterval(_radar.huntTimer); _radar.huntTimer=null; }
   const p=document.getElementById('hunt-panel'); if(p) p.style.display='none';
   radarRenderList();
