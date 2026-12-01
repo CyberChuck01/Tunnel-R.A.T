@@ -5,6 +5,11 @@
 # tunnel-rat-uconsole installer + systemd service.
 """
 Tunnel R.A.T. Dashboard v19
++ RADAR counter-surveillance: BLE devices are now huntable too (RSSI meter +
+  Geiger audio, same as Wi-Fi). Safe-list — tap 🔒 to mark an AP/MAC known-good
+  (/opt/tunnel-rat/config/safe-devices.txt); anything not on it rings amber as
+  unknown/rogue. Per-device detection counter (×N sightings this session) with
+  a repeat-tracker readout flagging the unknown seen most often.
 + RADAR hunt mode: Geiger-counter audio — click pace (and pitch) rise as the
   locked target's signal climbs; 🔊/🔇 toggle in the hunt panel (Web Audio).
 + Flipper link channel now also answers the Tunnel R.A.T. Control app (JSON):
@@ -1758,6 +1763,62 @@ def wifi_radio():
     return jsonify({'ok': True, 'mode': mode, 'adapter': adapter,
                     'ap_iface': AP_IFACE, 'auto': _svc_active('tunnel-rat-radio')})
 
+# ── Radar safe-list + detection tally (counter-surveillance) ─────────
+RADAR_SAFE_FILE = '/opt/tunnel-rat/config/safe-devices.txt'
+RADAR_SEEN = {}                 # id -> {name,t,count,first,last} (this run)
+_RADAR_LOCK = threading.Lock()
+
+def _radar_safe_load():
+    d = {}
+    try:
+        with open(RADAR_SAFE_FILE) as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith('#'):
+                    continue
+                parts = line.split(',', 1)
+                mac = parts[0].strip().upper()
+                if mac:
+                    d[mac] = parts[1].strip() if len(parts) > 1 else ''
+    except Exception:
+        pass
+    return d
+
+def _radar_safe_save(d):
+    try:
+        os.makedirs(os.path.dirname(RADAR_SAFE_FILE), exist_ok=True)
+        with open(RADAR_SAFE_FILE, 'w') as f:
+            f.write('# Tunnel R.A.T. radar safe-list — known-good APs / MACs\n')
+            f.write('# format: MAC[,label]\n')
+            for mac, label in sorted(d.items()):
+                f.write(mac + ((',' + label) if label else '') + '\n')
+        return True
+    except Exception:
+        return False
+
+def _radar_tally(out):
+    """Fold this sweep into the detection counters and tag each contact with
+    safe/count/first/last so the UI can flag rogues and repeat trackers."""
+    safe = _radar_safe_load()
+    now = int(time.time())
+    with _RADAR_LOCK:
+        for s in out:
+            rid = s['id'].upper()
+            e = RADAR_SEEN.get(rid)
+            if e is None:
+                e = {'name': s.get('name', ''), 't': s.get('t', ''),
+                     'count': 0, 'first': now, 'last': now}
+                RADAR_SEEN[rid] = e
+            e['count'] += 1
+            e['last'] = now
+            if s.get('name'):
+                e['name'] = s['name']
+            s['safe'] = rid in safe
+            s['count'] = e['count']
+            s['first'] = e['first']
+            s['last'] = e['last']
+    return len(safe)
+
 @app.route('/api/radar/scan')
 @require_api_key
 def radar_scan():
@@ -1804,29 +1865,79 @@ def radar_scan():
                 out.append({'t': 'ble', 'id': mac, 'name': name or mac, 'sig': None})
         except Exception:
             pass
-    return jsonify({'ok': True, 'signals': out, 'ifaces': ifaces})
+    safe_n = _radar_tally(out)
+    return jsonify({'ok': True, 'signals': out, 'ifaces': ifaces,
+                    'safe_count': safe_n, 'tracked': len(RADAR_SEEN)})
 
 @app.route('/api/radar/hunt')
 @require_api_key
 def radar_hunt():
     """Targeted re-scan for one BSSID so the hunt meter gets a fresh signal
     reading each poll — aim a directional antenna or walk, watch it climb."""
-    bssid = (request.args.get('bssid') or '').upper()
-    iface = request.args.get('iface') or ''
-    if not bssid:
+    typ = (request.args.get('type') or 'wifi').lower()
+    tid = (request.args.get('bssid') or request.args.get('addr') or '').upper()
+    if not tid:
         return jsonify({'ok': False, 'error': 'no target'})
+    if typ == 'ble':
+        # keep discovery warm, then read this MAC's live RSSI
+        try:
+            subprocess.Popen(['bluetoothctl', '--timeout', '3', 'scan', 'on'],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+        rssi = None
+        try:
+            r = subprocess.run(['bluetoothctl', 'info', tid],
+                               capture_output=True, text=True, timeout=6)
+            mm = re.search(r'RSSI:\s*(-?\d+)', r.stdout)
+            if mm:
+                rssi = int(mm.group(1))
+        except Exception:
+            pass
+        if rssi is None:
+            return jsonify({'ok': True, 'found': False, 'signal': 0})
+        # RSSI ~ -100 dBm (far) .. -30 dBm (close)  ->  0..100 %
+        pct = int(max(0, min(100, round((rssi + 100) * (100.0 / 70.0)))))
+        return jsonify({'ok': True, 'found': True, 'signal': pct,
+                        'rssi': rssi, 'chan': ''})
+    iface = request.args.get('iface') or ''
     args = ['-t', '-f', 'BSSID,SIGNAL,CHAN,SSID', 'device', 'wifi', 'list', '--rescan', 'yes']
     if iface:
         args += ['ifname', iface]
     rc, o, _ = _nm(args, timeout=12)
     for line in o.splitlines():
         p = _nm_split(line)
-        if len(p) >= 2 and p[0].upper() == bssid:
+        if len(p) >= 2 and p[0].upper() == tid:
             return jsonify({'ok': True, 'found': True,
                             'signal': int(p[1]) if p[1].isdigit() else 0,
                             'chan': p[2] if len(p) > 2 else '',
                             'ssid': p[3] if len(p) > 3 else ''})
     return jsonify({'ok': True, 'found': False, 'signal': 0})
+
+
+@app.route('/api/radar/safe')
+@require_api_key
+def radar_safe_list():
+    d = _radar_safe_load()
+    return jsonify({'ok': True, 'safe': [{'id': k, 'label': v} for k, v in sorted(d.items())]})
+
+@app.route('/api/radar/safe/add')
+@require_api_key
+def radar_safe_add():
+    rid = (request.args.get('id') or '').strip().upper()
+    if not rid or len(rid) < 4:
+        return jsonify({'ok': False, 'error': 'no id'})
+    d = _radar_safe_load()
+    d[rid] = (request.args.get('label') or '').strip()[:40]
+    return jsonify({'ok': _radar_safe_save(d), 'safe_count': len(d)})
+
+@app.route('/api/radar/safe/del')
+@require_api_key
+def radar_safe_del():
+    rid = (request.args.get('id') or '').strip().upper()
+    d = _radar_safe_load()
+    d.pop(rid, None)
+    return jsonify({'ok': _radar_safe_save(d), 'safe_count': len(d)})
 
 
 # ── WiFi Pineapple Pager ─────────────────────────────────────────────
@@ -4769,7 +4880,7 @@ IP mappings on the LAN"><span class="icon">📋</span>ARP Table</button>
 
     <div class="tab-content" id="left-radar">
       <div class="panel-title">RADAR — all adapters</div>
-      <div style="font-size:.72em;color:var(--dim);margin-bottom:10px">One sweep over every nearby signal your radios can see. Toggle sources; a blip closer to center = stronger signal.</div>
+      <div style="font-size:.72em;color:var(--dim);margin-bottom:10px">One sweep over every nearby signal your radios can see. Closer to center = stronger. Tap a contact to hunt it (Wi-Fi or BLE); tap 🔒 to mark it safe — unknown devices ring amber. ×N = times seen this session, so repeat trackers stand out.</div>
       <div class="section-label">SIGNALS</div>
       <label style="display:flex;align-items:center;gap:6px;font-size:.8em;margin-bottom:5px;cursor:pointer"><input type="checkbox" id="rt-wifi" checked onchange="radarKick()"> <span style="color:#33ff66">● Wi-Fi</span> <span id="rc-wifi" style="color:var(--dim);margin-left:auto">0</span></label>
       <label style="display:flex;align-items:center;gap:6px;font-size:.8em;margin-bottom:5px;cursor:pointer"><input type="checkbox" id="rt-ble" onchange="radarKick()"> <span style="color:#3aa0ff">● BLE</span> <span id="rc-ble" style="color:var(--dim);margin-left:auto">0</span></label>
@@ -4778,7 +4889,8 @@ IP mappings on the LAN"><span class="icon">📋</span>ARP Table</button>
         <button class="tool-btn" style="margin:0;width:auto" onclick="radarKick()"><span class="icon">🔄</span>Rescan</button>
         <button class="tool-btn" style="margin:0;width:auto" onclick="radarPause()"><span class="icon">⏯</span><span id="radar-pausetxt">Pause</span></button>
       </div>
-      <div id="radar-status" style="font-size:.7em;color:var(--dim);margin-bottom:8px">idle</div>
+      <div id="radar-status" style="font-size:.7em;color:var(--dim);margin-bottom:4px">idle</div>
+      <div id="radar-watch" style="font-size:.68em;color:var(--dim);margin-bottom:8px">🔒 0 safe · ⚠ 0 unknown</div>
       <div id="hunt-panel" style="display:none;margin:8px 0;padding:8px;border:1px solid #6a5210;background:#0a0700">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
           <span style="color:#ffcc33;font-size:.74em;letter-spacing:.08em">◎ HUNTING</span>
@@ -6524,7 +6636,7 @@ function radioMode(){
 }
 
 // ---- RADAR — one sweep over every adapter's signals ----
-let _radar={raf:null,poll:null,ang:0,paused:false,seen:{},sig:[]};
+let _radar={raf:null,poll:null,ang:0,paused:false,seen:{},sig:[],safe:new Set()};
 function radarTypes(){ let t=[]; const w=document.getElementById('rt-wifi'),b=document.getElementById('rt-ble');
   if(w&&w.checked)t.push('wifi'); if(b&&b.checked)t.push('ble'); return t; }
 function radarAngle(id){ let h=0; for(let i=0;i<id.length;i++){h=(h*31+id.charCodeAt(i))>>>0;} return (h%3600)/3600*Math.PI*2; }
@@ -6537,10 +6649,44 @@ function radarRenderList(){
   const el=document.getElementById('radar-list'); if(!el) return;
   const types=radarTypes();
   const rows=_radar.sig.filter(s=>types.includes(s.t)).sort((a,b)=>(b.sig||0)-(a.sig||0)).slice(0,40);
-  el.innerHTML=rows.map(s=>{ const c=s.t==='wifi'?'#33ff66':'#3aa0ff'; const sig=s.sig!=null?(s.sig+'%'):'ble';
-    const huntable=s.t==='wifi'; const on=_radar.hunt&&_radar.hunt.id===s.id;
-    return '<div '+(huntable?'onclick="radarHunt(\''+s.id+'\')"':'')+' title="'+(huntable?'Hunt this AP':'')+'" style="display:flex;gap:6px;padding:1px 0;'+(huntable?'cursor:pointer;':'')+(on?'background:#1a1400;':'')+'"><span style="color:'+c+'">'+(on?'◎':'●')+'</span><span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+esc(s.name)+'</span><span style="color:var(--dim)">'+sig+'</span></div>';
+  el.innerHTML=rows.map(s=>{
+    const c=s.t==='wifi'?'#33ff66':'#3aa0ff';
+    const sig=s.sig!=null?(s.sig+'%'):'ble';
+    const on=_radar.hunt&&_radar.hunt.id===s.id;
+    const safe=_radar.safe.has(s.id);
+    const cnt=s.count||1;
+    const idj=s.id.replace(/'/g,'');
+    return '<div style="display:flex;gap:6px;align-items:center;padding:1px 0;'+(on?'background:#1a1400;':'')+'">'
+      +'<span title="'+(safe?'safe — tap to unmark':'unknown — tap to mark safe')+'" onclick="radarSafeToggle(\''+idj+'\')" style="cursor:pointer;color:'+(safe?'#33ff66':'#ffae33')+'">'+(safe?'🔒':'⚠')+'</span>'
+      +'<span onclick="radarHunt(\''+idj+'\')" title="Hunt this device" style="cursor:pointer;color:'+c+'">'+(on?'◎':'●')+'</span>'
+      +'<span onclick="radarHunt(\''+idj+'\')" style="flex:1;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap'+(safe?'':';color:#ffd9a0')+'">'+esc(s.name)+'</span>'
+      +'<span style="color:var(--dim)" title="times detected this session">×'+cnt+'</span>'
+      +'<span style="color:var(--dim);min-width:34px;text-align:right">'+sig+'</span>'
+      +'</div>';
   }).join('') || '<div style="color:var(--dim)">no contacts</div>';
+}
+function radarWatch(){
+  const el=document.getElementById('radar-watch'); if(!el) return;
+  const types=radarTypes();
+  const vis=_radar.sig.filter(s=>types.includes(s.t));
+  const unknown=vis.filter(s=>!_radar.safe.has(s.id));
+  let top=null; unknown.forEach(s=>{ if(!top||(s.count||0)>(top.count||0)) top=s; });
+  let h='🔒 '+(vis.length-unknown.length)+' safe · <span style="color:#ffae33">⚠ '+unknown.length+' unknown</span>';
+  if(top && (top.count||0)>=3){ h+=' · <span style="color:#ff7755" title="unknown device seen most often — possible repeat tracker">🔁 '+esc((top.name||top.id).slice(0,16))+' ×'+top.count+'</span>'; }
+  el.innerHTML=h;
+}
+function radarSafeLoad(){
+  fetch('/api/radar/safe',{headers:{'X-API-Key':TR_KEY}}).then(r=>r.json()).then(d=>{
+    if(d&&d.ok){ _radar.safe=new Set((d.safe||[]).map(x=>x.id)); radarRenderList(); radarWatch(); }
+  }).catch(()=>{});
+}
+function radarSafeToggle(id){
+  const have=_radar.safe.has(id), seen=_radar.seen[id]||{};
+  const ep=have?('/api/radar/safe/del?id='+encodeURIComponent(id))
+               :('/api/radar/safe/add?id='+encodeURIComponent(id)+'&label='+encodeURIComponent((seen.name||'').slice(0,40))+'&type='+(seen.t||''));
+  if(have)_radar.safe.delete(id); else _radar.safe.add(id);   // optimistic
+  radarRenderList(); radarWatch();
+  fetch(ep,{headers:{'X-API-Key':TR_KEY}}).catch(()=>{});
 }
 function radarKick(){
   const types=radarTypes(), st=document.getElementById('radar-status');
@@ -6551,7 +6697,7 @@ function radarKick(){
     const now=Date.now();
     (d.signals||[]).forEach(s=>{ s.ang=radarAngle(s.id); s.seen=now; _radar.seen[s.id]=s; });
     _radar.sig=Object.values(_radar.seen).filter(s=>now-s.seen<30000);
-    radarCounts(); radarRenderList();
+    radarCounts(); radarRenderList(); radarWatch();
     if(st)st.textContent=_radar.sig.length+' contacts · '+new Date().toLocaleTimeString();
   }).catch(()=>{ if(st)st.textContent='scan error'; });
 }
@@ -6581,6 +6727,11 @@ function radarDraw(){
     // resting dot
     ctx.fillStyle='rgba('+base+','+(0.28+0.4*fresh)+')';
     ctx.beginPath(); ctx.arc(x,y,s.t==='wifi'?3.5:3,0,Math.PI*2); ctx.fill();
+    // rogue marker — amber ring on anything NOT on the safe-list
+    if(!_radar.safe.has(s.id)){
+      ctx.strokeStyle='rgba(255,174,51,'+(0.35+0.4*fresh)+')'; ctx.lineWidth=1.5;
+      ctx.beginPath(); ctx.arc(x,y,6,0,Math.PI*2); ctx.stroke();
+    }
     // FLASH bright as the sweep pings it, and name it so you know which one
     if(fresh>0.22){
       // soft glow halo
@@ -6627,6 +6778,7 @@ function radarStart(){
   if(cv && !cv._huntBound){ cv._huntBound=true; cv.style.cursor='crosshair'; cv.addEventListener('click', radarCanvasClick); }
   if(!_radar.raf) radarDraw();
   radarKick();
+  radarSafeLoad();
   if(!_radar.poll) _radar.poll=setInterval(()=>{ if(!_radar.paused) radarKick(); }, 6000);
 }
 function radarStop(){
@@ -6674,7 +6826,7 @@ function geigerToggle(){
 // ---- HUNT / direction-find: lock a target, watch its signal climb ----
 function radarHunt(id){
   const s=_radar.seen[id]; if(!s) return;
-  _radar.hunt={id:id, name:s.name, bssid:s.id, iface:s['if']||'', peak:0, last:null};
+  _radar.hunt={id:id, name:s.name, bssid:s.id, iface:s['if']||'', t:s.t, peak:0, last:null};
   const pnl=document.getElementById('hunt-panel'); if(pnl) pnl.style.display='block';
   const nm=document.getElementById('hunt-name'); if(nm) nm.textContent=s.name+'  ['+s.id+']';
   const pk=document.getElementById('hunt-peak'); if(pk) pk.style.left='0%';
@@ -6687,13 +6839,15 @@ function radarHunt(id){
 }
 function radarHuntPoll(){
   const hunt=_radar.hunt; if(!hunt) return;
-  const q='/api/radar/hunt?bssid='+encodeURIComponent(hunt.bssid)+(hunt.iface?('&iface='+encodeURIComponent(hunt.iface)):'');
+  const q = hunt.t==='ble'
+    ? '/api/radar/hunt?type=ble&addr='+encodeURIComponent(hunt.bssid)
+    : '/api/radar/hunt?bssid='+encodeURIComponent(hunt.bssid)+(hunt.iface?('&iface='+encodeURIComponent(hunt.iface)):'');
   fetch(q,{headers:{'X-API-Key':TR_KEY}}).then(r=>r.json()).then(d=>{
     if(!d.ok||!_radar.hunt) return;
     const sig=d.found?d.signal:0;
     _geiger.sig=sig;
     const bar=document.getElementById('hunt-bar'); if(bar) bar.style.width=sig+'%';
-    const val=document.getElementById('hunt-val'); if(val) val.textContent=d.found?(sig+'% · ch '+(d.chan||'?')):'· lost ·';
+    const val=document.getElementById('hunt-val'); if(val) val.textContent=d.found?(sig+'%'+(d.rssi!=null?(' · '+d.rssi+'dBm'):(' · ch '+(d.chan||'?')))):'· lost ·';
     const tr=document.getElementById('hunt-trend');
     if(tr){
       if(hunt.last==null){ tr.textContent='—'; tr.style.color='var(--dim)'; }
@@ -6717,7 +6871,7 @@ function radarCanvasClick(e){
   const cv=e.currentTarget, rect=cv.getBoundingClientRect();
   const mx=e.clientX-rect.left, my=e.clientY-rect.top;
   const types=radarTypes(); let best=null, bd=20;
-  _radar.sig.forEach(s=>{ if(s.t!=='wifi'||!types.includes(s.t)||s._x==null) return;
+  _radar.sig.forEach(s=>{ if(!types.includes(s.t)||s._x==null) return;
     const d=Math.hypot(s._x-mx, s._y-my); if(d<bd){ bd=d; best=s; } });
   if(best) radarHunt(best.id);
 }
