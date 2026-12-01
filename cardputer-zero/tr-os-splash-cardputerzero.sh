@@ -27,7 +27,19 @@ else
   echo "[warn] no cmdline.txt found"
 fi
 
-# 3. disable plymouth boot splash service (best-effort)
+# 3. strip M5's FIRMWARE splash (the first "M5 STACK" screen, shown before Linux)
+CFGT=/boot/firmware/config.txt; [ -f "$CFGT" ] || CFGT=/boot/config.txt
+if [ -f "$CFGT" ] && grep -q '^splash_screen=' "$CFGT"; then
+  cp "$CFGT" "$CFGT.trbak.$(date +%s)"
+  sed -i 's/^splash_screen=/#splash_screen=/' "$CFGT"
+  echo "[ok] disabled M5 firmware splash (splash_screen=)"
+fi
+# replace the stray boot splash.bmp with our rat too (insurance)
+[ -f "$INSTALL_DIR/web/tr-splash-${DEV}.bmp" ] && [ -f /boot/firmware/splash.bmp ] && \
+  install -m0755 "$INSTALL_DIR/web/tr-splash-${DEV}.bmp" /boot/firmware/splash.bmp 2>/dev/null || true
+
+# 4. retire the dead framebuffer-write splash service + plymouth
+systemctl disable --now tunnel-rat-splash.service 2>/dev/null || true
 systemctl disable plymouth-start.service plymouth-quit.service 2>/dev/null || true
 
 echo
