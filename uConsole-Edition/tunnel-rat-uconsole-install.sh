@@ -407,6 +407,15 @@ for v in openpgp.min.js xterm.min.js xterm.min.css; do
   fi
 done
 
+# --- theme background art (per-theme tinted rats; served by /bg/<name>) ---
+if [[ -d "${SRC_DIR}/backgrounds" ]]; then
+  for bg in "${SRC_DIR}/backgrounds/"*.jpg; do
+    [[ -f "$bg" ]] || continue
+    install -m 0644 -o "$RUN_USER" -g "$RUN_USER" "$bg" "${BG_DIR}/$(basename "$bg")" \
+      && say "  background: $(basename "$bg")"
+  done
+fi
+
 # --- config seeds (never clobber the user's own edits on a re-run) ---
 if [[ -f "${SRC_DIR}/companions/surveillance_ouis.txt" && ! -f "${CONFIG_DIR}/surveillance_ouis.txt" ]]; then
   install -m 0644 -o "$RUN_USER" -g "$RUN_USER" \
