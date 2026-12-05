@@ -17,6 +17,14 @@ Tunnel R.A.T. (Remote Access & Traffic interception) is a comprehensive network 
 
 ---
 
+## Editions
+
+Tunnel R.A.T. also runs on other hardware — each edition lives in its own self-contained folder:
+
+- **[uConsole Edition](uConsole-Edition/)** — the full platform ported to the ClockworkPi uConsole (CM4) on ak-rex DragonOS. Same dashboard, tools, and rat UI as the NanoPi build, plus an AIO SDR auto-detect panel in the RADIO tab. Install steps and details in [`uConsole-Edition/README.md`](uConsole-Edition/README.md).
+
+---
+
 ## Features
 
 ### 1. **ARP Spoofing**
