@@ -5732,6 +5732,7 @@ html,body{max-width:100%;overflow-x:hidden}
   .tab-btn.active{ box-shadow:0 0 12px rgba(255,80,80,.55); }
   .tool-btn{ font-size:13.5px; padding:12px 12px; min-height:46px; color:var(--xred); }
   .tool-btn .icon{ font-size:1.15em; }
+  #nav{ flex-wrap:wrap; row-gap:4px; }   /* bigger tabs wrap instead of clipping RADAR off the edge */
   #statusbar{ font-size:12px; padding:7px 16px; }
 </style>
 </head>
