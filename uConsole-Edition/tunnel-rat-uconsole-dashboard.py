@@ -1,10 +1,42 @@
 #!/usr/bin/env python3
-# Device: Tunnel R.A.T. (ClockworkPi uConsole / CM4) - main dashboard (v19 port)
+# Device: Tunnel R.A.T. (ClockworkPi uConsole / CM4) - main dashboard (v20: radio manager)
 # Ported from the NanoPi Zero2 v19 dashboard, UI preserved 1:1. Environment
 # (user=dragon, /opt/tunnel-rat tree, wlan0, /dev/portapack) set up by the
 # tunnel-rat-uconsole installer + systemd service.
 """
-Tunnel R.A.T. Dashboard v19
+Tunnel R.A.T. Dashboard v21 (uConsole)
++ RADAR SDR LAYERS (toggles on the RADAR tab): Sub-GHz devices (rtl_433 on
+  433.92/315 — TPMS tire sensors drawn as diamonds, remotes, sensors, with
+  RSSI so the repeat-tracker counter catches a car that keeps showing up),
+  Aircraft overhead (ADS-B plotted at REAL bearing/distance from the GPS
+  fix, north up, 40 km rings; circling aircraft flagged ORBIT from the
+  heading history; a watchlist of ICAO hexes / callsigns flags WATCH),
+  RF tripwire (hits from the RADIO-tab tripwire flash the ring + show as
+  fading RF contacts), and RF HUNT (Geiger meter on any frequency — bug
+  sweep / find a transmitter). One dongle (job "radar") is time-sliced
+  between layers; a second dongle or a running ADS-B job gets its own.
+Earlier (v20):
++ RADIO MANAGER: every attached SDR (NooElec RTL dongles by serial, the
+  H4M PortaPack/HackRF by mode) gets a persistent job — adsb / ism / trunk /
+  tripwire / fm / share — in config/radios.json. RTL dongles carry the
+  always-on work so the PortaPack can stay in Mayhem mode; it only flips to
+  HackRF mode for wideband jobs. rtl_eeprom serial burn-in from the UI.
++ P25 TRUNKING: SDRTrunk (GUI) or OP25 (headless, web UI :8081, speaker
+  audio) with a Baltimore County P25 seed (sysid 389 / WACN BEE00 / NAC 381)
+  + fire/EMS talkgroup tags, OP25 trunk.tsv generator, and a control-channel
+  HUNT (steady-carrier finder over 851–869 MHz). One-tap 46.460 MHz analog
+  fire/EMS dispatch listener through the uConsole speaker.
++ TRIPWIRE: background sweep over a watch list (presets: BCo dispatch, FRS/
+  GMRS, MURS, ISM, marine, air guard); GPS-tagged alerts when a frequency
+  jumps above its rolling baseline -> captures/sdr/tripwire.jsonl.
++ SOAPY REMOTE share: SoapySDRServer makes every attached radio usable over
+  WiFi by the NanoPi hub / a laptop (driver=remote).
++ PORTAPACK SD: browse + pull files over the Mayhem shell (ls/filesize/
+  fopen/fread) into captures/portapack/sd; wardrive/recon logs copied to the
+  wardrive map folder.
++ FIRMWARE: hackrf_spiflash backup / flash from /opt/tunnel-rat/firmware,
+  fetch latest OSSL-fork or upstream Mayhem .bin from GitHub.
+Earlier (v19):
 + RADAR faster lock-on: sweep refresh 6s -> 3s, and the hunt meter now re-polls
   the instant each reading returns (self-paced, ~sub-2s) instead of a fixed 2s
   wait; an in-flight guard keeps scans from stacking.
@@ -1868,9 +1900,26 @@ def radar_scan():
                 out.append({'t': 'ble', 'id': mac, 'name': name or mac, 'sig': None})
         except Exception:
             pass
+    # v21 — SDR layers: sub-GHz devices + aircraft from the radar SDR worker,
+    # tripwire hits as short-lived RF contacts (and as ring flashes)
+    sdr_types = types & {'subghz', 'adsb'}
+    if sdr_types:
+        out.extend(_rsdr_contacts(sdr_types))
+    alerts = []
+    if 'rf' in types:
+        try:
+            since = float(request.args.get('since', '0'))
+        except ValueError:
+            since = 0.0
+        alerts = [a for a in TW['alerts'] if a['t'] > since][-10:]
+        for a in TW['alerts'][-30:]:
+            if time.time() - a['t'] < 45:
+                out.append({'t': 'rf', 'id': f"rf:{a['key']}", 'name': f"{a['label'] or a['mhz']} · {a['mhz']} MHz",
+                            'sig': int(max(10, min(100, a['delta'] * 3))), 'extra': f"+{a['delta']} dB", 'mhz': a['mhz']})
     safe_n = _radar_tally(out)
     return jsonify({'ok': True, 'signals': out, 'ifaces': ifaces,
-                    'safe_count': safe_n, 'tracked': len(RADAR_SEEN)})
+                    'safe_count': safe_n, 'tracked': len(RADAR_SEEN),
+                    'alerts': alerts, 'sdr': _rsdr_state(), 'now': time.time()})
 
 @app.route('/api/radar/hunt')
 @require_api_key
@@ -2991,6 +3040,1598 @@ def sdr_ism():
                     'output': ((r.stdout or '') + (r.stderr or '')).strip()[-4000:]})
 
 
+
+# ════════════════════════════════════════════════════════════════════════
+# v20 — RADIO MANAGER  (uConsole: "PortaPack as the SDR companion")
+# ════════════════════════════════════════════════════════════════════════
+# Every attached radio (RTL-SDR dongles by serial, HackRF/PortaPack by mode)
+# gets a JOB: free / adsb / ism / trunk / tripwire / fm / share. Assignments
+# persist in /opt/tunnel-rat/config/radios.json keyed by serial, so the
+# NooElec Nano 3 and SMArt v5 keep their roles across reboots.
+#   - RTL dongles do the always-on work (ADS-B, rtl_433, P25 trunking) —
+#     they never need the PortaPack to leave Mayhem mode.
+#   - The PortaPack only flips to HackRF mode for wideband jobs (sweep, IQ,
+#     tripwire, trunking when it's the only wide radio, network share).
+# Plus: SDRTrunk / OP25 trunking with a Baltimore County P25 seed + control-
+# channel hunt, a frequency TRIPWIRE, SoapySDR network share, PortaPack SD
+# pull over the Mayhem shell, and firmware backup / flash / fetch.
+
+import urllib.request as _urlreq
+import zipfile as _zipfile
+import io as _io
+
+RADIO_CFG      = '/opt/tunnel-rat/config/radios.json'
+RADIO_JOBS     = ('free', 'radar', 'adsb', 'ism', 'trunk', 'tripwire', 'fm', 'share')
+TRUNK_DIR      = '/opt/tunnel-rat/trunk'
+FW_DIR         = '/opt/tunnel-rat/firmware'
+TRIPWIRE_CFG   = '/opt/tunnel-rat/config/tripwire.json'
+TRIPWIRE_LOG   = f"{CAPTURES_BASE}/sdr/tripwire.jsonl"
+RUN_USER       = os.environ.get('TR_RUN_USER') or os.path.basename(HOME.rstrip('/')) or 'dragon'
+RTL_VIDPID     = {('0bda', '2832'), ('0bda', '2838')}
+radio_lock     = threading.Lock()
+RADIO_RUN      = {}     # job -> {'proc','radio','since','note','log'}
+
+
+def _radio_cfg_load():
+    try:
+        with open(RADIO_CFG) as f:
+            return _json.load(f)
+    except Exception:
+        return {'assign': {}, 'names': {}}
+
+def _radio_cfg_save(cfg):
+    os.makedirs(os.path.dirname(RADIO_CFG), exist_ok=True)
+    with open(RADIO_CFG, 'w') as f:
+        _json.dump(cfg, f, indent=2)
+
+def _rtl_dongles():
+    """RTL2832U dongles from sysfs in bus order (= librtlsdr index order).
+    -> [{'id','serial','product','index','busnum','devnum'}]"""
+    found = []
+    for d in glob.glob('/sys/bus/usb/devices/*'):
+        if (_sysfs(d + '/idVendor'), _sysfs(d + '/idProduct')) not in RTL_VIDPID:
+            continue
+        try:
+            bus, dev = int(_sysfs(d + '/busnum') or 0), int(_sysfs(d + '/devnum') or 0)
+        except ValueError:
+            bus, dev = 0, 0
+        found.append({'serial': _sysfs(d + '/serial') or '', 'product': _sysfs(d + '/product') or 'RTL2832U',
+                      'manufacturer': _sysfs(d + '/manufacturer') or '', 'busnum': bus, 'devnum': dev})
+    found.sort(key=lambda x: (x['busnum'], x['devnum']))
+    for i, r in enumerate(found):
+        r['index'] = i
+        r['id'] = 'rtl:' + (r['serial'] or f'idx{i}')
+        r['kind'] = 'rtl'
+    return found
+
+def _radios():
+    """All radios + their jobs. HackRF/PortaPack appears as one radio whose
+    availability depends on the mode it's in."""
+    cfg = _radio_cfg_load()
+    out = _rtl_dongles()
+    pp = _pp_mode()
+    if pp['mode'] != 'none':
+        out.append({'id': 'hackrf', 'kind': 'hackrf', 'serial': '', 'index': 0,
+                    'product': pp.get('product') or 'HackRF / PortaPack',
+                    'mode': pp['mode'], 'manufacturer': 'Great Scott Gadgets'})
+    busy = {v['radio']: j for j, v in RADIO_RUN.items() if _job_alive(j)}
+    for r in out:
+        r['name'] = cfg.get('names', {}).get(r['id'], '')
+        r['job'] = cfg.get('assign', {}).get(r['id'], 'free')
+        r['running'] = busy.get(r['id'])
+        if r['kind'] == 'hackrf':
+            r['ready'] = r['mode'] == 'hackrf'
+        else:
+            r['ready'] = True
+    return out
+
+def _radio_by_id(rid):
+    for r in _radios():
+        if r['id'] == rid:
+            return r
+    return None
+
+def _radio_for_job(job):
+    """First radio assigned to this job, else a sensible fallback."""
+    rs = _radios()
+    for r in rs:
+        if r['job'] == job and not r['running']:
+            return r
+    # fallback: a free RTL first, then a free HackRF in SDR mode
+    for r in rs:
+        if r['kind'] == 'rtl' and r['job'] == 'free' and not r['running']:
+            return r
+    for r in rs:
+        if r['kind'] == 'hackrf' and r['ready'] and not r['running'] and r['job'] in ('free', job):
+            return r
+    return None
+
+def _rtl_dev_arg(r):
+    """rtl_* tools take '-d <serial>' (librtlsdr matches a serial string) or an index."""
+    return r['serial'] if r.get('serial') else str(r.get('index', 0))
+
+def _job_alive(job):
+    if job == 'tripwire':
+        return bool(TW['thread'] and TW['thread'].is_alive())
+    if job == 'share':
+        return bool(SHARE.get('proc') and SHARE['proc'].poll() is None)
+    v = RADIO_RUN.get(job)
+    return bool(v and v.get('proc') and v['proc'].poll() is None)
+
+def _job_stop(job):
+    v = RADIO_RUN.get(job)
+    if v and v.get('proc') and v['proc'].poll() is None:
+        try:
+            os.killpg(os.getpgid(v['proc'].pid), signal.SIGTERM)
+            v['proc'].wait(timeout=4)
+        except Exception:
+            try:
+                v['proc'].kill()
+            except Exception:
+                pass
+    RADIO_RUN.pop(job, None)
+
+def _job_start(job, radio, cmd, note='', env=None, user=None, cwd=None):
+    """Spawn a radio job in its own process group, logging to captures/logs."""
+    _job_stop(job)
+    os.makedirs(TOOL_DIRS['logs'], exist_ok=True)
+    logp = f"{TOOL_DIRS['logs']}/radio-{job}.log"
+    e = dict(os.environ)
+    if env:
+        e.update(env)
+    if user and user != 'root':
+        cmd = ['runuser', '-u', user, '--', 'env'] + [f'{k}={v}' for k, v in (env or {}).items()] + cmd
+    lf = open(logp, 'ab')
+    proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                            preexec_fn=os.setsid, env=e, cwd=cwd)
+    RADIO_RUN[job] = {'proc': proc, 'radio': radio['id'], 'since': time.time(), 'note': note,
+                      'log': logp, 'cmd': ' '.join(cmd)}
+    log(f'Radio job {job} on {radio.get("name") or radio["id"]}: {note or cmd[0]}')
+    return proc
+
+def _tail(path, n=40):
+    try:
+        with open(path, 'rb') as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 16000))
+            return '\n'.join(f.read().decode('utf-8', 'replace').splitlines()[-n:])
+    except OSError:
+        return ''
+
+@app.route('/api/radios')
+@require_api_key
+def api_radios():
+    jobs = {}
+    for j, v in RADIO_RUN.items():
+        jobs[j] = {'alive': _job_alive(j), 'radio': v['radio'], 'since': int(time.time() - v['since']),
+                   'note': v.get('note', '')}
+    return jsonify({'ok': True, 'radios': _radios(), 'jobs': jobs, 'portapack': _pp_mode(),
+                    'tripwire': _tw_state(), 'share': _share_state(), 'trunk': _trunk_state()})
+
+@app.route('/api/radios/assign', methods=['POST'])
+@require_api_key
+def api_radios_assign():
+    b = request.get_json(silent=True) or {}
+    rid, job = (b.get('id') or '').strip(), (b.get('job') or 'free').strip()
+    if job not in RADIO_JOBS:
+        return jsonify({'ok': False, 'error': f'job must be one of {", ".join(RADIO_JOBS)}'})
+    if not _radio_by_id(rid):
+        return jsonify({'ok': False, 'error': 'radio not attached'})
+    cfg = _radio_cfg_load()
+    cfg.setdefault('assign', {})[rid] = job
+    if b.get('name') is not None:
+        cfg.setdefault('names', {})[rid] = str(b.get('name'))[:24]
+    _radio_cfg_save(cfg)
+    log(f'Radio {rid} → {job}')
+    return jsonify({'ok': True})
+
+@app.route('/api/radios/serial', methods=['POST'])
+@require_api_key
+def api_radios_serial():
+    """Burn a new serial into an RTL dongle's EEPROM (rtl_eeprom -s). Needs a
+    re-plug afterwards; this is how the Nano 3 / SMArt v5 keep distinct roles."""
+    b = request.get_json(silent=True) or {}
+    r = _radio_by_id((b.get('id') or '').strip())
+    new = (b.get('serial') or '').strip()
+    if not r or r['kind'] != 'rtl':
+        return jsonify({'ok': False, 'error': 'pick an RTL dongle'})
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,12}', new):
+        return jsonify({'ok': False, 'error': 'serial: 1–12 letters/digits/_/-'})
+    if r['running']:
+        return jsonify({'ok': False, 'error': f"dongle busy ({r['running']}) — stop that job first"})
+    try:
+        p = subprocess.run(['rtl_eeprom', '-d', str(r['index']), '-s', new], input='y\n',
+                           capture_output=True, text=True, timeout=20)
+    except FileNotFoundError:
+        return jsonify({'ok': False, 'error': 'rtl_eeprom missing (rtl-sdr package)'})
+    except subprocess.TimeoutExpired:
+        return jsonify({'ok': False, 'error': 'rtl_eeprom hung — unplug/replug and retry'})
+    # carry the assignment over to the new id
+    cfg = _radio_cfg_load()
+    for key in ('assign', 'names'):
+        if r['id'] in cfg.get(key, {}):
+            cfg[key]['rtl:' + new] = cfg[key].pop(r['id'])
+    _radio_cfg_save(cfg)
+    log(f'RTL serial set: {r["id"]} → {new} (replug the dongle)')
+    return jsonify({'ok': True, 'output': (p.stdout + p.stderr)[-1500:],
+                    'msg': f'Serial written as "{new}". Unplug and replug the dongle to use it.'})
+
+@app.route('/api/radios/job', methods=['POST'])
+@require_api_key
+def api_radios_job():
+    """Start / stop a long-running job on its assigned radio."""
+    b = request.get_json(silent=True) or {}
+    job, action = (b.get('job') or '').strip(), (b.get('action') or 'start')
+    if job not in ('adsb', 'ism', 'fm'):
+        return jsonify({'ok': False, 'error': 'job: adsb, ism or fm (trunk/tripwire/share have their own buttons)'})
+    if action == 'stop':
+        _job_stop(job)
+        return jsonify({'ok': True, 'msg': f'{job} stopped'})
+    r = _radio_for_job(job)
+    if not r:
+        return jsonify({'ok': False, 'error': 'no free radio for that job — assign one in the Radio Manager'})
+    if r['kind'] == 'hackrf' and not r['ready']:
+        return jsonify({'ok': False, 'error': 'the PortaPack is assigned but still in Mayhem mode — tap "SDR mode"'})
+    try:
+        if job == 'adsb':
+            return jsonify(_start_adsb(r))
+        if job == 'ism':
+            freq = b.get('freq', '433.92M')
+            if freq not in ('315M', '433.92M', '868M', '915M'):
+                freq = '433.92M'
+            return jsonify(_start_ism(r, freq))
+        if job == 'fm':
+            return jsonify(_start_fm(r, b.get('freq', '46.46M'), b.get('mode', 'nbfm')))
+    except FileNotFoundError as e:
+        return jsonify({'ok': False, 'error': f'tool missing: {e.filename} — re-run the installer'})
+
+def _which(*names):
+    for n in names:
+        p = _shutil.which(n)
+        if p:
+            return p
+    return ''
+
+def _start_adsb(r):
+    if r['kind'] != 'rtl':
+        return {'ok': False, 'error': 'ADS-B decoders (dump1090/readsb) only speak RTL-SDR — assign a NooElec dongle'}
+    cmd = _dump1090_cmd(r, 30003)
+    if cmd:
+        note = f'{os.path.basename(cmd[0])} SBS :30003 (Beast :30005)'
+    else:
+        cmd = ['rtl_adsb', '-d', _rtl_dev_arg(r), '-V']
+        note = 'rtl_adsb (no dump1090 — raw frames only)'
+    _job_start('adsb', r, cmd, note)
+    return {'ok': True, 'msg': f"ADS-B on {r.get('name') or r['product']}: {note}"}
+
+def _start_ism(r, freq):
+    os.makedirs(TOOL_DIRS['sdr'], exist_ok=True)
+    out = f"{TOOL_DIRS['sdr']}/rtl433_live_{freq}.jsonl"
+    if r['kind'] == 'hackrf':
+        dev = ['-d', 'driver=hackrf', '-s', '2000000', '-g', 'LNA=32,VGA=20,AMP=0']
+    else:
+        dev = ['-d', ':' + r['serial'] if r['serial'] else str(r['index'])]
+    cmd = ['rtl_433', *dev, '-f', freq, '-M', 'time:iso', '-M', 'protocol', '-F', f'json:{out}', '-F', 'kv']
+    _job_start('ism', r, cmd, f'rtl_433 {freq} → {os.path.basename(out)}')
+    return {'ok': True, 'msg': f'rtl_433 listening on {freq} ({r.get("name") or r["product"]}) — decoded devices land in {out}', 'file': out}
+
+def _start_fm(r, freq, mode):
+    """Narrow/wide FM to the uConsole speaker (aplay). 46.46 MHz = Baltimore
+    County fire/EMS dispatch simulcast (analog, no trunking needed)."""
+    if r['kind'] != 'rtl':
+        return {'ok': False, 'error': 'the FM listener uses an RTL dongle (rtl_fm)'}
+    if not re.fullmatch(r'\d+(\.\d+)?[MmKk]?', str(freq)):
+        return {'ok': False, 'error': 'freq like 46.46M or 462.5625M'}
+    mode = 'wbfm' if mode == 'wbfm' else 'fm'
+    rate = '200000' if mode == 'wbfm' else '12000'
+    play = _which('aplay')
+    if not play:
+        return {'ok': False, 'error': 'aplay missing (alsa-utils) — re-run the installer'}
+    # rtl_fm -> aplay through a shell pipeline (one process group, one log)
+    sh = (f"rtl_fm -d {_rtl_dev_arg(r)} -f {freq} -M {mode} -s {rate} -l 25 -E deemp -g 40 "
+          f"| aplay -r {'32000' if mode=='wbfm' else '12000'} -f S16_LE -t raw -c 1 -q")
+    if mode == 'wbfm':
+        sh = sh.replace('-s 200000', '-s 200000 -r 32000')
+    _job_start('fm', r, ['bash', '-c', sh], f'rtl_fm {freq} {mode} → speaker')
+    return {'ok': True, 'msg': f'Listening to {freq} ({mode}) on the uConsole speaker'}
+
+@app.route('/api/radios/log')
+@require_api_key
+def api_radios_log():
+    job = request.args.get('job', '')
+    v = RADIO_RUN.get(job)
+    if not v:
+        p = f"{TOOL_DIRS['logs']}/radio-{job}.log"
+        return jsonify({'ok': True, 'alive': False, 'log': _tail(p)})
+    return jsonify({'ok': True, 'alive': _job_alive(job), 'log': _tail(v['log']), 'cmd': v.get('cmd', '')})
+
+@app.route('/api/radios/adsb/aircraft')
+@require_api_key
+def api_adsb_aircraft():
+    """Aircraft list: aircraft.json if the decoder writes one, else a 2 s tap
+    of the SBS feed on :30003 (works with classic dump1090 too)."""
+    for p in ('/run/dump1090-fa/aircraft.json', '/run/readsb/aircraft.json'):
+        try:
+            with open(p) as f:
+                j = _json.load(f)
+            ac = [a for a in j.get('aircraft', []) if a.get('seen', 999) < 60]
+            ac.sort(key=lambda a: a.get('seen', 0))
+            return jsonify({'ok': True, 'count': len(ac), 'aircraft': ac[:60], 'src': p})
+        except Exception:
+            continue
+    if _job_alive('adsb'):
+        _rsdr_sbs_pump(30003, time.time() + 2.5)
+    now = time.time()
+    ac = []
+    for a in RSDR.get('ac', {}).values():
+        if now - a.get('seen_t', 0) < 60:
+            ac.append({'hex': a['hex'], 'flight': a.get('flight', ''), 'alt_baro': a.get('alt_baro'),
+                       'gs': a.get('gs'), 'lat': a.get('lat'), 'lon': a.get('lon'),
+                       'seen': int(now - a.get('seen_t', now))})
+    ac.sort(key=lambda a: a['seen'])
+    return jsonify({'ok': True, 'count': len(ac), 'aircraft': ac[:60], 'src': 'sbs:30003' if ac else None})
+
+@app.route('/api/radios/ism/recent')
+@require_api_key
+def api_ism_recent():
+    files = sorted(glob.glob(f"{TOOL_DIRS['sdr']}/rtl433_live_*.jsonl"), key=os.path.getmtime, reverse=True)
+    rows = []
+    for fp in files[:2]:
+        for line in _tail(fp, 80).splitlines():
+            try:
+                j = _json.loads(line)
+                rows.append({'time': j.get('time', ''), 'model': j.get('model', '?'), 'id': j.get('id', ''),
+                             'channel': j.get('channel', ''), 'rssi': j.get('rssi', ''),
+                             'extra': {k: v for k, v in j.items() if k in ('temperature_C', 'humidity', 'battery_ok', 'pressure_kPa', 'tpms', 'button', 'code', 'state')}})
+            except ValueError:
+                continue
+    rows.sort(key=lambda x: x['time'], reverse=True)
+    return jsonify({'ok': True, 'rows': rows[:60]})
+
+
+# ── Trunking: SDRTrunk (GUI) or OP25 (headless) ─────────────────────────
+# Baltimore County, MD — Motorola P25 Phase I, 800 MHz, system ID 389,
+# WACN BEE00, NAC 381 (north) / 382 (south). Fire/EMS dispatch is TG 9450
+# (also simulcast in analog on 46.460 MHz). Control-channel frequencies
+# aren't published outside the RadioReference DB — use the CC HUNT below or
+# paste them from RR into the box.
+TRUNK_SEED = {
+    'name': 'Baltimore County MD P25',
+    'sysid': '389', 'wacn': 'BEE00', 'nac': '381', 'band': '851–869 MHz',
+    'cc': [],   # filled by the user / CC hunt
+    'tgs': [
+        (9450, 'FIRE DISP', 'Fire/EMS Dispatch (also 46.460 analog)'),
+        (9455, 'ADO', 'Administrative Duty Officer'),
+        (9456, 'ADM', 'Fire Admin'),
+        (9457, 'SUP', 'Supply & Maintenance'),
+        (9458, 'EMS SUP', 'EMS Supervisor'),
+        (9459, 'DFM', 'Deputy Fire Marshal'),
+        (9460, 'AC 10', 'Bn1 announcement for TAC 11-19'),
+        (9461, 'TAC 11', 'Bn1 command net'),
+        (9462, 'TAC 12', 'Bn1 primary ops'),
+        (9463, 'TAC 13', 'Bn1 expansion 1'),
+        (9464, 'TAC 14', 'Bn1 expansion 2'),
+        (9465, 'TAC 15', 'Bn1 expansion 3'),
+        (9466, 'TAC 16', 'Bn1 expansion 4'),
+        (9467, 'TAC 17', 'Bn1 expansion 5'),
+        (9468, 'TAC 18', 'Bn1 expansion 6 (typically EMS)'),
+        (9469, 'TAC 19', 'Bn1 expansion (typically HAZMAT)'),
+    ],
+}
+
+def _trunk_cfg_path():
+    return f'{TRUNK_DIR}/system.json'
+
+def _trunk_cfg():
+    try:
+        with open(_trunk_cfg_path()) as f:
+            c = _json.load(f)
+    except Exception:
+        c = {}
+    base = {k: v for k, v in TRUNK_SEED.items()}
+    base['tgs'] = [list(t) for t in TRUNK_SEED['tgs']]
+    base.update(c)
+    return base
+
+def _trunk_cfg_save(c):
+    os.makedirs(TRUNK_DIR, exist_ok=True)
+    with open(_trunk_cfg_path(), 'w') as f:
+        _json.dump(c, f, indent=2)
+
+def _find_sdrtrunk():
+    cands = [_which('sdrtrunk', 'sdr-trunk')]
+    cands += glob.glob('/opt/sdrtrunk*/bin/sdr-trunk') + glob.glob('/opt/sdr-trunk*/bin/sdr-trunk')
+    cands += glob.glob('/usr/src/sdr-trunk*/bin/sdr-trunk') + glob.glob('/usr/src/sdrtrunk*/bin/sdr-trunk')
+    cands += glob.glob(f'{HOME}/sdr-trunk*/bin/sdr-trunk') + glob.glob(f'{HOME}/sdrtrunk*/bin/sdr-trunk')
+    cands += glob.glob(f'{HOME}/SDRTrunk/sdr-trunk*/bin/sdr-trunk') + glob.glob('/usr/local/sdr-trunk*/bin/sdr-trunk')
+    for c in cands:
+        if c and os.access(c, os.X_OK):
+            return c
+    return ''
+
+def _find_op25():
+    cands = [_which('rx.py')]
+    cands += glob.glob('/usr/src/op25/op25/gr-op25_repeater/apps/rx.py')
+    cands += glob.glob(f'{HOME}/op25/op25/gr-op25_repeater/apps/rx.py')
+    cands += glob.glob('/opt/op25/op25/gr-op25_repeater/apps/rx.py')
+    cands += glob.glob('/usr/src/*op25*/op25/gr-op25_repeater/apps/rx.py')
+    for c in cands:
+        if c and os.path.isfile(c):
+            return c
+    return ''
+
+def _trunk_state():
+    return {'sdrtrunk': bool(_find_sdrtrunk()), 'op25': bool(_find_op25()),
+            'running': _job_alive('trunk'), 'engine': RADIO_RUN.get('trunk', {}).get('note', ''),
+            'op25_ui': 'http://%s:8081' % (request.host.split(':')[0] if request else '127.0.0.1') if _job_alive('trunk') and 'OP25' in RADIO_RUN.get('trunk', {}).get('note', '') else None}
+
+@app.route('/api/trunk/config', methods=['GET', 'POST'])
+@require_api_key
+def api_trunk_config():
+    if request.method == 'GET':
+        return jsonify({'ok': True, 'cfg': _trunk_cfg()})
+    b = request.get_json(silent=True) or {}
+    c = _trunk_cfg()
+    for k in ('name', 'sysid', 'wacn', 'nac'):
+        if k in b:
+            c[k] = str(b[k]).strip()[:40]
+    if 'cc' in b:
+        cc = []
+        for x in re.split(r'[,\s]+', str(b['cc'])):
+            try:
+                v = float(x)
+                if 100 <= v <= 1000:
+                    cc.append(round(v, 5))
+            except ValueError:
+                pass
+        c['cc'] = cc
+    _trunk_cfg_save(c)
+    _write_op25_files(c)
+    return jsonify({'ok': True, 'cfg': c})
+
+def _write_op25_files(c):
+    """OP25 trunk.tsv + talkgroup tags (what rx.py -T reads)."""
+    os.makedirs(TRUNK_DIR, exist_ok=True)
+    tags = f'{TRUNK_DIR}/tgs.tsv'
+    with open(tags, 'w') as f:
+        for tg, tag, desc in c.get('tgs', []):
+            f.write(f'{tg}\t{tag} - {desc}\n')
+    cc = ','.join(f'{x:.5f}'.rstrip('0').rstrip('.') for x in c.get('cc', []))
+    nac = c.get('nac', '0')
+    try:
+        nac_hex = '0x%x' % int(str(nac), 16)
+    except ValueError:
+        nac_hex = '0x0'
+    with open(f'{TRUNK_DIR}/trunk.tsv', 'w') as f:
+        f.write('Sysname\tControl Channel List\tOffset\tNAC\tModulation\tTGID Tags File\tWhitelist\tBlacklist\tCenter Frequency\n')
+        f.write(f"{c.get('name','P25')}\t{cc}\t0\t{nac_hex}\tC4FM\t{tags}\t\t\t\n")
+    return f'{TRUNK_DIR}/trunk.tsv'
+
+@app.route('/api/trunk/start', methods=['POST'])
+@require_api_key
+def api_trunk_start():
+    b = request.get_json(silent=True) or {}
+    engine = b.get('engine', 'auto')
+    c = _trunk_cfg()
+    sdrt, op25 = _find_sdrtrunk(), _find_op25()
+    if engine == 'auto':
+        engine = 'sdrtrunk' if sdrt else ('op25' if op25 else '')
+    if not engine:
+        return jsonify({'ok': False, 'error': 'Neither SDRTrunk nor OP25 found — re-run the installer (it fetches SDRTrunk)'})
+    _job_stop('trunk')
+    if engine == 'sdrtrunk':
+        if not sdrt:
+            return jsonify({'ok': False, 'error': 'SDRTrunk not installed'})
+        env = {'DISPLAY': os.environ.get('TR_DISPLAY', ':0'), 'XAUTHORITY': f'{HOME}/.Xauthority',
+               'HOME': HOME, 'JAVA_TOOL_OPTIONS': '-Xmx1500m'}
+        r = {'id': 'gui', 'name': 'SDRTrunk', 'product': 'SDRTrunk'}
+        _job_start('trunk', r, [sdrt], 'SDRTrunk GUI', env=env, user=RUN_USER, cwd=HOME)
+        return jsonify({'ok': True, 'msg': 'SDRTrunk opened on the uConsole screen. In it: Playlist → add a P25 Phase 1 channel for '
+                        f"{c['name']} (sysid {c['sysid']}, WACN {c['wacn']}, NAC {c['nac']}) with control channel(s) "
+                        f"{', '.join(map(str, c['cc'])) or '<run CC HUNT first>'}; pick the NooElec tuner(s) under Tuners. "
+                        'Talkgroups 9450 (dispatch) and 9458/9468 are the EMS ones.'})
+    # OP25 headless: needs a control channel + a dongle
+    if not op25:
+        return jsonify({'ok': False, 'error': 'OP25 (rx.py) not found on this DragonOS'})
+    if not c.get('cc'):
+        return jsonify({'ok': False, 'error': 'OP25 needs a control channel — run CC HUNT or paste one into the box'})
+    r = _radio_for_job('trunk')
+    if not r:
+        return jsonify({'ok': False, 'error': 'no free radio for trunking — assign one in the Radio Manager'})
+    tsv = _write_op25_files(c)
+    if r['kind'] == 'rtl':
+        args, rate, gain = f"rtl={_rtl_dev_arg(r)}", '1000000', 'LNA:36'
+    else:
+        if not r['ready']:
+            return jsonify({'ok': False, 'error': 'PortaPack assigned to trunking but not in SDR mode'})
+        args, rate, gain = 'hackrf=0', '4000000', 'LNA:32,VGA:20'
+    audio = ['-O', 'default'] if _which('aplay') else []
+    cmd = ['python3', op25, '--args', args, '-N', gain, '-S', rate, '-q', '0', '-T', tsv, '-V', '-2',
+           '-l', 'http:0.0.0.0:8081', *audio]
+    _job_start('trunk', r, cmd, 'OP25 headless', cwd=os.path.dirname(op25))
+    return jsonify({'ok': True, 'msg': f"OP25 following {c['name']} on {r.get('name') or r['product']} — web UI on port 8081, audio to the uConsole speaker"})
+
+@app.route('/api/trunk/stop', methods=['POST'])
+@require_api_key
+def api_trunk_stop():
+    _job_stop('trunk')
+    return jsonify({'ok': True})
+
+@app.route('/api/trunk/cchunt', methods=['POST'])
+@require_api_key
+def api_trunk_cchunt():
+    """Control-channel hunt: a P25 control channel is an always-on 12.5 kHz
+    carrier, so after a few integrated passes across the band it's the set of
+    strongest *steady* peaks. Uses the assigned trunk radio (RTL via
+    rtl_power, HackRF via hackrf_sweep)."""
+    b = request.get_json(silent=True) or {}
+    try:
+        lo, hi = float(b.get('lo', 851)), float(b.get('hi', 869))
+        secs = max(6, min(60, int(b.get('secs', 15))))
+    except (TypeError, ValueError):
+        return jsonify({'ok': False, 'error': 'lo/hi in MHz, secs 6–60'})
+    r = _radio_for_job('trunk') or _radio_for_job('free')
+    if not r:
+        return jsonify({'ok': False, 'error': 'no free radio'})
+    tmp = '/tmp/tr_cchunt.csv'
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass
+    if r['kind'] == 'rtl':
+        cmd = ['rtl_power', '-d', _rtl_dev_arg(r), '-f', f'{lo:g}M:{hi:g}M:6250', '-g', '28', '-i', '2', '-e', f'{secs}s', tmp]
+    else:
+        if not r['ready']:
+            return jsonify({'ok': False, 'error': 'PortaPack not in SDR mode'})
+        _hrf_live_stop()
+        cmd = ['hackrf_sweep', '-f', f'{int(lo)}:{int(hi)+1}', '-w', '6250', '-l', '24', '-g', '20', '-N', str(secs * 4), '-r', tmp]
+    lines = []
+    for attempt in (1, 2):          # a dongle just released by rtl_fm can need a moment
+        try:
+            subprocess.run(cmd, capture_output=True, text=True, timeout=secs + 40)
+        except FileNotFoundError:
+            return jsonify({'ok': False, 'error': f'{cmd[0]} missing'})
+        except subprocess.TimeoutExpired:
+            return jsonify({'ok': False, 'error': 'hunt timed out'})
+        try:
+            with open(tmp) as f:
+                lines = [l for l in f if l.count(',') > 6]
+        except OSError:
+            lines = []
+        if lines:
+            break
+        time.sleep(1.5)
+    if not lines:
+        return jsonify({'ok': False, 'error': 'no sweep data (is the dongle free? try again in a few seconds)'})
+    # Per-hop normalisation: each retune has its own gain/offset (and the v5
+    # on a hub drops samples on some hops), so judge every bin against the
+    # median of ITS hop rather than one global floor. Edge bins are skipped.
+    hops = {}
+    for line in lines:
+        p = line.strip().split(',')
+        try:
+            low, step = float(p[2]), float(p[4])
+            vals = [float(v) for v in p[6:]]
+        except ValueError:
+            continue
+        if not vals or step <= 0:
+            continue
+        hops.setdefault((low, step), []).append(vals)
+    acc, cnt = {}, {}
+    for (low, step), passes in hops.items():
+        n = min(len(v) for v in passes)
+        avg = [sum(v[i] for v in passes) / len(passes) for i in range(n)]
+        fin = sorted(x for x in avg if _math.isfinite(x))
+        if len(fin) < 8:
+            continue
+        med = fin[len(fin) // 2]
+        edge = max(2, int(n * 0.04))
+        for i in range(edge, n - edge):
+            v = avg[i]
+            if not _math.isfinite(v):
+                continue
+            fkhz = int(round((low + (i + 0.5) * step) / 12500.0)) * 12.5
+            if fkhz / 1000.0 < lo + 0.05 or fkhz / 1000.0 > hi - 0.05:
+                continue
+            acc[fkhz] = max(acc.get(fkhz, -999.0), v - med)
+            cnt[fkhz] = cnt.get(fkhz, 0) + 1
+    if not acc:
+        return jsonify({'ok': False, 'error': 'sweep produced no usable bins'})
+    floor = 0.0
+    cands = sorted(((k, v) for k, v in acc.items() if v > 10), key=lambda t: -t[1])
+    picked = []
+    for k, v in cands:
+        if all(abs(k - pk) > 25 for pk, _ in picked):
+            picked.append((k, v))
+        if len(picked) >= 10:
+            break
+    out = [{'mhz': round(k / 1000.0, 4), 'db': round(v, 1), 'above_floor': round(v, 1)} for k, v in picked]
+    log(f'CC hunt {lo}-{hi} MHz on {r["id"]}: {len(out)} steady carriers')
+    return jsonify({'ok': True, 'radio': r.get('name') or r['product'], 'floor_db': round(floor, 1), 'candidates': out,
+                    'hint': 'dB = how far each carrier sits above its own sweep segment. Steady carriers in the 851–869 MHz band are usually control channels (P25 CC = constant 9600-baud data). Try the top one or two in SDRTrunk/OP25; voice channels come and go, control channels never do.'})
+
+
+# ── Frequency TRIPWIRE ───────────────────────────────────────────────────
+# A background sweep over the watch list; when a watched frequency jumps
+# >threshold dB above its rolling baseline we log an alert (GPS-tagged).
+TW = {'thread': None, 'proc': None, 'stop': False, 'alerts': [], 'baseline': {}, 'last': {},
+      'radio': None, 'since': 0, 'err': ''}
+TW_PRESETS = [
+    {'label': 'BCo Fire/EMS dispatch (analog)', 'mhz': 46.460, 'bw': 20},
+    {'label': 'MURS 1', 'mhz': 151.820, 'bw': 12.5}, {'label': 'MURS 2', 'mhz': 151.880, 'bw': 12.5},
+    {'label': 'FRS/GMRS 1', 'mhz': 462.5625, 'bw': 12.5}, {'label': 'FRS/GMRS 2', 'mhz': 462.5875, 'bw': 12.5},
+    {'label': 'FRS 8', 'mhz': 467.5625, 'bw': 12.5}, {'label': 'ISM 433.92', 'mhz': 433.920, 'bw': 200},
+    {'label': 'Key fob 315', 'mhz': 315.000, 'bw': 200}, {'label': 'ISM 915', 'mhz': 915.000, 'bw': 500},
+    {'label': 'Marine 16', 'mhz': 156.800, 'bw': 25}, {'label': 'Air guard 121.5', 'mhz': 121.500, 'bw': 25},
+]
+
+def _tw_cfg():
+    try:
+        with open(TRIPWIRE_CFG) as f:
+            c = _json.load(f)
+    except Exception:
+        c = {}
+    c.setdefault('watch', [{'label': 'BCo Fire/EMS dispatch (analog)', 'mhz': 46.46, 'bw': 20},
+                           {'label': 'FRS/GMRS 1', 'mhz': 462.5625, 'bw': 12.5},
+                           {'label': 'ISM 433.92', 'mhz': 433.92, 'bw': 200}])
+    c.setdefault('threshold', 12)
+    c.setdefault('interval', 2)
+    return c
+
+def _tw_save(c):
+    os.makedirs(os.path.dirname(TRIPWIRE_CFG), exist_ok=True)
+    with open(TRIPWIRE_CFG, 'w') as f:
+        _json.dump(c, f, indent=2)
+
+def _tw_state():
+    alive = bool(TW['thread'] and TW['thread'].is_alive())
+    return {'running': alive, 'radio': TW['radio'], 'since': int(time.time() - TW['since']) if alive else 0,
+            'alerts': TW['alerts'][-30:][::-1], 'last': TW['last'], 'err': TW['err']}
+
+def _tw_loop(r, cfg):
+    watch = cfg['watch']
+    thr, interval = float(cfg['threshold']), float(cfg['interval'])
+    alpha = 0.08       # baseline EMA
+    try:
+        if r['kind'] == 'rtl':
+            # one rtl_power process per contiguous band is expensive; the dongle
+            # can only see 2.4 MHz at once, so sweep lo..hi of the watch list
+            lo = min(w['mhz'] for w in watch) - 0.2
+            hi = max(w['mhz'] for w in watch) + 0.2
+            cmd = ['rtl_power', '-d', _rtl_dev_arg(r), '-f', f'{lo}M:{hi}M:6250', '-g', '40', '-i', str(interval), '-']
+        else:
+            lo = int(min(w['mhz'] for w in watch)) ; hi = int(max(w['mhz'] for w in watch)) + 1
+            cmd = ['hackrf_sweep', '-f', f'{max(1,lo)}:{hi}', '-w', '6250', '-l', '32', '-g', '20']
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, preexec_fn=os.setsid)
+        TW['proc'] = proc
+        cur = {}
+        first = None
+        for raw in iter(proc.stdout.readline, b''):
+            if TW['stop']:
+                break
+            p = raw.decode('ascii', 'replace').split(',')
+            if len(p) < 7:
+                continue
+            try:
+                low, step = float(p[2]), float(p[4])
+                vals = [float(v) for v in p[6:]]
+            except ValueError:
+                continue
+            if r['kind'] == 'hackrf':
+                if first is None:
+                    first = low
+                elif low == first:
+                    _tw_eval(cur, watch, thr, alpha)
+                    cur = {}
+                cur[low] = (step, vals)
+            else:
+                cur[low] = (step, vals)
+                # rtl_power emits one line per hop; evaluate every time the first hop recurs
+                if first is None:
+                    first = low
+                elif low == first:
+                    _tw_eval(cur, watch, thr, alpha)
+                    cur = {}
+    except FileNotFoundError as e:
+        TW['err'] = f'{e.filename} missing'
+    except Exception as e:
+        TW['err'] = str(e)
+    finally:
+        p = TW.get('proc')
+        if p and p.poll() is None:
+            try:
+                os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+            except Exception:
+                pass
+        TW['proc'] = None
+
+def _tw_eval(cur, watch, thr, alpha):
+    now = time.time()
+    for w in watch:
+        key = f"{w['mhz']:.4f}"
+        c_hz, half = w['mhz'] * 1e6, (w.get('bw', 12.5) * 1e3) / 2 + 3125
+        best = None
+        for low, (step, vals) in cur.items():
+            for i, v in enumerate(vals):
+                f = low + (i + 0.5) * step
+                if abs(f - c_hz) <= half and _math.isfinite(v):
+                    best = v if best is None else max(best, v)
+        if best is None:
+            continue
+        base = TW['baseline'].get(key)
+        if base is None:
+            TW['baseline'][key] = best
+            TW['last'][key] = {'db': round(best, 1), 'delta': 0, 't': int(now)}
+            continue
+        delta = best - base
+        TW['last'][key] = {'db': round(best, 1), 'delta': round(delta, 1), 't': int(now)}
+        if delta >= thr:
+            lastA = next((a for a in reversed(TW['alerts']) if a['key'] == key), None)
+            if not lastA or now - lastA['t'] > 8:
+                gps = _gps_fix()
+                a = {'key': key, 'label': w.get('label', ''), 'mhz': w['mhz'], 'db': round(best, 1),
+                     'delta': round(delta, 1), 't': int(now), 'time': datetime.now().isoformat(timespec='seconds'),
+                     'radio': TW['radio'], 'gps': gps}
+                TW['alerts'].append(a)
+                TW['alerts'] = TW['alerts'][-200:]
+                try:
+                    os.makedirs(os.path.dirname(TRIPWIRE_LOG), exist_ok=True)
+                    with open(TRIPWIRE_LOG, 'a') as f:
+                        f.write(_json.dumps(a) + '\n')
+                except OSError:
+                    pass
+                log(f"TRIPWIRE {w.get('label') or w['mhz']} MHz +{delta:.0f} dB")
+            # don't let an active carrier drag the baseline up
+            continue
+        TW['baseline'][key] = base + alpha * (best - base)
+
+@app.route('/api/tripwire/config', methods=['GET', 'POST'])
+@require_api_key
+def api_tripwire_config():
+    if request.method == 'GET':
+        return jsonify({'ok': True, 'cfg': _tw_cfg(), 'presets': TW_PRESETS})
+    b = request.get_json(silent=True) or {}
+    c = _tw_cfg()
+    if 'watch' in b and isinstance(b['watch'], list):
+        w = []
+        for it in b['watch'][:16]:
+            try:
+                mhz, bw = float(it.get('mhz')), float(it.get('bw', 12.5))
+                if 1 <= mhz <= 6000:
+                    w.append({'label': str(it.get('label', ''))[:32], 'mhz': round(mhz, 4), 'bw': max(6.25, min(2000, bw))})
+            except (TypeError, ValueError, AttributeError):
+                continue
+        if w:
+            c['watch'] = w
+    try:
+        c['threshold'] = max(3, min(60, float(b.get('threshold', c['threshold']))))
+        c['interval'] = max(1, min(10, float(b.get('interval', c['interval']))))
+    except (TypeError, ValueError):
+        pass
+    _tw_save(c)
+    return jsonify({'ok': True, 'cfg': c})
+
+@app.route('/api/tripwire/start', methods=['POST'])
+@require_api_key
+def api_tripwire_start():
+    if TW['thread'] and TW['thread'].is_alive():
+        return jsonify({'ok': True, 'msg': 'already running'})
+    cfg = _tw_cfg()
+    r = _radio_for_job('tripwire')
+    if not r:
+        return jsonify({'ok': False, 'error': 'no free radio — assign one to "tripwire"'})
+    if r['kind'] == 'hackrf' and not r['ready']:
+        return jsonify({'ok': False, 'error': 'PortaPack assigned but still in Mayhem mode'})
+    span = max(w['mhz'] for w in cfg['watch']) - min(w['mhz'] for w in cfg['watch'])
+    if r['kind'] == 'rtl' and span > 2.0:
+        return jsonify({'ok': False, 'error': f'an RTL dongle only sees ~2 MHz at once; your watch list spans {span:.1f} MHz. '
+                        'Assign the HackRF to tripwire (SDR mode) or trim the list.'})
+    if r['kind'] == 'hackrf':
+        _hrf_live_stop()
+    TW.update({'stop': False, 'alerts': TW['alerts'], 'baseline': {}, 'last': {}, 'radio': r.get('name') or r['id'],
+               'since': time.time(), 'err': ''})
+    RADIO_RUN['tripwire'] = {'proc': None, 'radio': r['id'], 'since': time.time(), 'note': 'tripwire', 'log': ''}
+    t = threading.Thread(target=_tw_loop, args=(r, cfg), daemon=True)
+    TW['thread'] = t
+    t.start()
+    log(f'Tripwire armed on {r.get("name") or r["id"]} ({len(cfg["watch"])} freqs)')
+    return jsonify({'ok': True, 'msg': f"Tripwire armed on {r.get('name') or r['product']} — watching {len(cfg['watch'])} frequencies"})
+
+@app.route('/api/tripwire/stop', methods=['POST'])
+@require_api_key
+def api_tripwire_stop():
+    TW['stop'] = True
+    p = TW.get('proc')
+    if p and p.poll() is None:
+        try:
+            os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+        except Exception:
+            pass
+    RADIO_RUN.pop('tripwire', None)
+    return jsonify({'ok': True})
+
+@app.route('/api/tripwire/state')
+@require_api_key
+def api_tripwire_state():
+    return jsonify({'ok': True, **_tw_state()})
+
+
+# ── SoapySDR network share (PortaPack as a network SDR for the NanoPi) ──
+SHARE = {'proc': None, 'since': 0}
+
+def _my_ips():
+    out = []
+    try:
+        r = subprocess.run(['ip', '-o', '-4', 'addr', 'show'], capture_output=True, text=True, timeout=3)
+        for line in r.stdout.splitlines():
+            m = re.search(r'^\d+:\s+(\S+)\s+inet\s+([\d.]+)', line)
+            if m and m.group(1) != 'lo':
+                out.append((m.group(1), m.group(2)))
+    except Exception:
+        pass
+    return out
+
+SHARE_UNIT = 'soapyremote-server'    # Debian's package ships (and enables) this unit
+
+def _share_unit_exists():
+    try:
+        r = subprocess.run(['systemctl', 'cat', SHARE_UNIT], capture_output=True, timeout=4)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+def _share_unit_active():
+    try:
+        return subprocess.run(['systemctl', 'is-active', '--quiet', SHARE_UNIT], timeout=4).returncode == 0
+    except Exception:
+        return False
+
+def _share_state():
+    alive = bool(SHARE['proc'] and SHARE['proc'].poll() is None) or _share_unit_active()
+    return {'running': alive, 'since': int(time.time() - SHARE['since']) if alive else 0,
+            'ips': _my_ips(), 'port': 55132, 'server': bool(_which('SoapySDRServer'))}
+
+@app.route('/api/share/start', methods=['POST'])
+@require_api_key
+def api_share_start():
+    srv = _which('SoapySDRServer')
+    if not srv:
+        return jsonify({'ok': False, 'error': 'SoapySDRServer missing (soapyremote-server) — re-run the installer'})
+    if (SHARE['proc'] and SHARE['proc'].poll() is None) or _share_unit_active():
+        return jsonify({'ok': True, 'msg': 'already sharing on :55132 — ' + ' | '.join(f'driver=remote,remote=tcp://{ip}:55132' for _, ip in _my_ips()[:2])})
+    if _share_unit_exists():
+        subprocess.run(['systemctl', 'start', SHARE_UNIT], capture_output=True, timeout=15)
+        SHARE['since'] = time.time()
+        if _share_unit_active():
+            log('SoapySDR network share ON (soapyremote-server.service)')
+            return jsonify({'ok': True, 'msg': 'Sharing every attached SDR over the network (soapyremote-server). From the NanoPi / a laptop: '
+                            + ' | '.join(f'driver=remote,remote=tcp://{ip}:55132,remote:driver=hackrf' for _, ip in _my_ips()[:2])
+                            + '  (or remote:driver=rtlsdr).'})
+    os.makedirs(TOOL_DIRS['logs'], exist_ok=True)
+    lf = open(f"{TOOL_DIRS['logs']}/radio-share.log", 'ab')
+    SHARE['proc'] = subprocess.Popen([srv, '--bind=0.0.0.0:55132'], stdout=lf, stderr=subprocess.STDOUT, preexec_fn=os.setsid)
+    SHARE['since'] = time.time()
+    RADIO_RUN['share'] = {'proc': SHARE['proc'], 'radio': 'all', 'since': time.time(), 'note': 'SoapySDRServer', 'log': lf.name}
+    ips = _my_ips()
+    log('SoapySDR network share ON (:55132)')
+    return jsonify({'ok': True, 'msg': 'Every attached SDR is now reachable over the network via SoapyRemote. From the NanoPi / a laptop: '
+                    + ' | '.join(f'driver=remote,remote=tcp://{ip}:55132,remote:driver=hackrf' for _, ip in ips[:2])
+                    + '  (or remote:driver=rtlsdr). gqrx / SDR++ / rtl_433 -d "driver=remote,remote=..." all work.'})
+
+@app.route('/api/share/stop', methods=['POST'])
+@require_api_key
+def api_share_stop():
+    _job_stop('share')
+    if _share_unit_exists():
+        subprocess.run(['systemctl', 'stop', SHARE_UNIT], capture_output=True, timeout=15)
+    p = SHARE['proc']
+    if p and p.poll() is None:
+        try:
+            os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+        except Exception:
+            pass
+    SHARE['proc'] = None
+    return jsonify({'ok': True})
+
+
+# ── PortaPack SD card over the Mayhem shell (ls / filesize / fopen / fread) ──
+_HEXPAIR = re.compile(r'(?<![0-9A-Fa-f])([0-9A-Fa-f]{2})(?![0-9A-Fa-f])')
+
+def _pp_path_ok(p):
+    return bool(re.fullmatch(r'/[A-Za-z0-9_./ \-]{0,120}', p)) and '..' not in p
+
+@app.route('/api/pp/sd/ls')
+@require_api_key
+def api_pp_sd_ls():
+    path = (request.args.get('path') or '/').strip() or '/'
+    if not _pp_path_ok(path):
+        return jsonify({'ok': False, 'error': 'bad path'})
+    try:
+        raw = PP.cmd(f'ls {path}', timeout=8)
+    except Exception as e:
+        return _pp_err(e)
+    items = []
+    for line in raw.split('\n'):
+        s = line.strip()
+        if not s or s.startswith(('ch>', 'ls ')):
+            continue
+        # Mayhem prints "name/" for folders in most builds; some print "<DIR> name"
+        isdir = s.endswith('/') or s.lower().startswith('<dir>')
+        name = s.rstrip('/').replace('<DIR>', '').replace('<dir>', '').strip()
+        size = None
+        m = re.match(r'^(.*?)\s+(\d+)\s*(bytes|B)?$', name)
+        if m and not isdir:
+            name, size = m.group(1).strip(), int(m.group(2))
+        if name:
+            items.append({'name': name, 'dir': isdir, 'size': size})
+    return jsonify({'ok': True, 'path': path, 'items': items, 'raw': raw[-3000:]})
+
+def _pp_fread_all(path, limit=2 * 1024 * 1024):
+    """fopen + repeated fread over the Mayhem shell. Mayhem answers fread with
+    the bytes as hex (chunk size capped by the firmware), so we pull in small
+    reads until we've got filesize bytes."""
+    szraw = PP.cmd(f'filesize {path}', timeout=5)
+    m = re.search(r'(\d+)', szraw)
+    if not m:
+        raise RuntimeError(f'filesize failed: {szraw[-200:] or "no reply"}')
+    size = int(m.group(1))
+    if size > limit:
+        raise RuntimeError(f'{size} bytes is over the {limit // 1048576} MB pull limit — grab it with sd_over_usb instead')
+    opened = PP.cmd(f'fopen {path}', timeout=5)
+    if 'error' in opened.lower() or 'fail' in opened.lower():
+        raise RuntimeError(f'fopen failed: {opened[-200:]}')
+    buf = bytearray()
+    try:
+        PP.cmd('fseek 0', timeout=3)
+        stalls = 0
+        while len(buf) < size:
+            want = min(512, size - len(buf))
+            rep = PP.cmd(f'fread {want}', timeout=6)
+            hexs = ''.join(_HEXPAIR.findall(rep.replace('ok', ' ')))
+            chunk = bytes.fromhex(hexs) if hexs else b''
+            if not chunk:
+                stalls += 1
+                if stalls > 3:
+                    raise RuntimeError(f'fread stalled at {len(buf)}/{size} bytes: {rep[-160:]}')
+                continue
+            stalls = 0
+            buf += chunk[:want]
+    finally:
+        try:
+            PP.cmd('fclose', timeout=3)
+        except Exception:
+            pass
+    return bytes(buf[:size])
+
+@app.route('/api/pp/sd/pull', methods=['POST'])
+@require_api_key
+def api_pp_sd_pull():
+    path = ((request.get_json(silent=True) or {}).get('path') or '').strip()
+    if not _pp_path_ok(path) or path.endswith('/'):
+        return jsonify({'ok': False, 'error': 'give a file path like /WARDRIVE/log.txt'})
+    try:
+        data = _pp_fread_all(path)
+    except Exception as e:
+        return _pp_err(e)
+    d = f"{TOOL_DIRS['portapack']}/sd"
+    os.makedirs(d, exist_ok=True)
+    dest = f"{d}/{stamp()}_{os.path.basename(path)}"
+    with open(dest, 'wb') as f:
+        f.write(data)
+    # PortaPack Wardriving / Recon logs → also drop a copy where the wardrive map looks
+    low = os.path.basename(path).lower()
+    if low.endswith(('.csv', '.txt', '.log')) and any(k in path.upper() for k in ('WARDRIVE', 'RECON', 'LOG', 'GPS', 'SUBGHZ', 'ADSB')):
+        os.makedirs(TOOL_DIRS['wardrive'], exist_ok=True)
+        _shutil.copy(dest, f"{TOOL_DIRS['wardrive']}/portapack_{os.path.basename(dest)}")
+    log(f'PortaPack SD pull {path} → portapack/sd/{os.path.basename(dest)} ({len(data)} B)')
+    return jsonify({'ok': True, 'saved': dest, 'bytes': len(data)})
+
+
+# ── Firmware: backup / flash / fetch (hackrf_spiflash, SDR mode) ─────────
+FW_REPOS = {
+    'mayhem': 'portapack-mayhem/mayhem-firmware',
+    'ossl':   'OpenSourceSDRLab/mayhem-firmware',
+}
+
+def _fw_list():
+    os.makedirs(FW_DIR, exist_ok=True)
+    out = []
+    for p in sorted(glob.glob(f'{FW_DIR}/*.bin'), key=os.path.getmtime, reverse=True):
+        out.append({'name': os.path.basename(p), 'size': os.path.getsize(p),
+                    'time': datetime.fromtimestamp(os.path.getmtime(p)).strftime('%Y-%m-%d %H:%M')})
+    return out
+
+@app.route('/api/pp/fw/list')
+@require_api_key
+def api_fw_list():
+    return jsonify({'ok': True, 'files': _fw_list(), 'dir': FW_DIR, 'mode': _pp_mode()['mode']})
+
+@app.route('/api/pp/fw/backup', methods=['POST'])
+@require_api_key
+def api_fw_backup():
+    err = _need_sdr_mode()
+    if err:
+        return err
+    _hrf_live_stop()
+    os.makedirs(FW_DIR, exist_ok=True)
+    dest = f'{FW_DIR}/{stamp()}_portapack-backup.bin'
+    with hrf_lock:
+        try:
+            r = subprocess.run(['hackrf_spiflash', '-r', dest], capture_output=True, text=True, timeout=240)
+        except FileNotFoundError:
+            return jsonify({'ok': False, 'error': 'hackrf_spiflash missing'})
+        except subprocess.TimeoutExpired:
+            return jsonify({'ok': False, 'error': 'backup timed out'})
+    ok = r.returncode == 0 and os.path.isfile(dest) and os.path.getsize(dest) > 0
+    if ok:
+        log(f'PortaPack firmware backed up → {os.path.basename(dest)}')
+    return jsonify({'ok': ok, 'saved': dest if ok else None, 'output': (r.stdout + r.stderr)[-1500:]})
+
+@app.route('/api/pp/fw/fetch', methods=['POST'])
+@require_api_key
+def api_fw_fetch():
+    """Download the latest release .bin (inside the *FIRMWARE*.zip) from GitHub."""
+    which = ((request.get_json(silent=True) or {}).get('repo') or 'ossl').strip()
+    repo = FW_REPOS.get(which)
+    if not repo:
+        return jsonify({'ok': False, 'error': 'repo: mayhem or ossl'})
+    try:
+        req = _urlreq.Request(f'https://api.github.com/repos/{repo}/releases/latest',
+                              headers={'User-Agent': 'tunnel-rat-uconsole', 'Accept': 'application/vnd.github+json'})
+        with _urlreq.urlopen(req, timeout=20) as resp:
+            rel = _json.load(resp)
+    except Exception as e:
+        return jsonify({'ok': False, 'error': f'GitHub lookup failed: {e}'})
+    tag = rel.get('tag_name', '?')
+    asset = None
+    for a in rel.get('assets', []):
+        n = a.get('name', '').lower()
+        if n.endswith('.bin'):
+            asset = a; break
+    if not asset:
+        for a in rel.get('assets', []):
+            n = a.get('name', '').lower()
+            if 'firmware' in n and n.endswith('.zip') and 'oci' not in n:
+                asset = a; break
+    if not asset:
+        return jsonify({'ok': False, 'error': f'no firmware asset in {repo} {tag}: ' + ', '.join(a.get('name', '') for a in rel.get('assets', []))[:400]})
+    try:
+        req = _urlreq.Request(asset['browser_download_url'], headers={'User-Agent': 'tunnel-rat-uconsole'})
+        with _urlreq.urlopen(req, timeout=120) as resp:
+            blob = resp.read()
+    except Exception as e:
+        return jsonify({'ok': False, 'error': f'download failed: {e}'})
+    os.makedirs(FW_DIR, exist_ok=True)
+    saved = []
+    if asset['name'].lower().endswith('.zip'):
+        with _zipfile.ZipFile(_io.BytesIO(blob)) as z:
+            for n in z.namelist():
+                if n.lower().endswith('.bin'):
+                    dest = f"{FW_DIR}/{which}_{tag}_{os.path.basename(n)}"
+                    with open(dest, 'wb') as f:
+                        f.write(z.read(n))
+                    saved.append(dest)
+    else:
+        dest = f"{FW_DIR}/{which}_{tag}_{asset['name']}"
+        with open(dest, 'wb') as f:
+            f.write(blob)
+        saved.append(dest)
+    log(f'Fetched {repo} {tag}: {len(saved)} .bin')
+    return jsonify({'ok': bool(saved), 'tag': tag, 'repo': repo, 'saved': saved, 'files': _fw_list()})
+
+@app.route('/api/pp/fw/flash', methods=['POST'])
+@require_api_key
+def api_fw_flash():
+    b = request.get_json(silent=True) or {}
+    name = os.path.basename((b.get('file') or '').strip())
+    path = f'{FW_DIR}/{name}'
+    if not name.endswith('.bin') or not os.path.isfile(path):
+        return jsonify({'ok': False, 'error': 'pick a .bin from the firmware folder'})
+    if b.get('confirm') != name:
+        return jsonify({'ok': False, 'error': 'confirmation mismatch — the UI must send the file name back as confirm'})
+    err = _need_sdr_mode()
+    if err:
+        return err
+    sz = os.path.getsize(path)
+    if not (200_000 <= sz <= 2_200_000):
+        return jsonify({'ok': False, 'error': f'{sz} bytes does not look like a PortaPack firmware image'})
+    _hrf_live_stop()
+    with hrf_lock:
+        try:
+            r = subprocess.run(['hackrf_spiflash', '-w', path], capture_output=True, text=True, timeout=400)
+        except FileNotFoundError:
+            return jsonify({'ok': False, 'error': 'hackrf_spiflash missing'})
+        except subprocess.TimeoutExpired:
+            return jsonify({'ok': False, 'error': 'flash timed out — do NOT unplug; retry'})
+    ok = r.returncode == 0
+    if ok:
+        log(f'PortaPack flashed with {name}')
+        try:
+            subprocess.run(['hackrf_spiflash', '-R'], capture_output=True, timeout=15)
+        except Exception:
+            pass
+    return jsonify({'ok': ok, 'output': (r.stdout + r.stderr)[-2000:],
+                    'msg': 'Flashed — the PortaPack is rebooting into the new firmware.' if ok else 'Flash reported an error; check the output. The old firmware is usually still intact if writing never started.'})
+
+@app.route('/api/pp/fw/delete', methods=['POST'])
+@require_api_key
+def api_fw_delete():
+    name = os.path.basename(((request.get_json(silent=True) or {}).get('file') or '').strip())
+    p = f'{FW_DIR}/{name}'
+    if name.endswith('.bin') and os.path.isfile(p):
+        os.remove(p)
+        return jsonify({'ok': True, 'files': _fw_list()})
+    return jsonify({'ok': False, 'error': 'no such file'})
+
+
+# ── Baltimore County EMS quick-listen (analog 46.460 MHz fallback) ──────
+@app.route('/api/radios/ems', methods=['POST'])
+@require_api_key
+def api_radios_ems():
+    """One tap: dispatch audio on 46.460 MHz through the uConsole speaker.
+    Uses any free RTL dongle (R820T2 tunes down to ~24 MHz)."""
+    action = (request.get_json(silent=True) or {}).get('action', 'start')
+    if action == 'stop':
+        _job_stop('fm')
+        return jsonify({'ok': True, 'msg': 'stopped'})
+    r = _radio_for_job('fm')
+    if not r or r['kind'] != 'rtl':
+        return jsonify({'ok': False, 'error': 'needs a free NooElec dongle (rtl_fm) — the HackRF path is the trunking one'})
+    try:
+        return jsonify(_start_fm(r, '46.46M', 'nbfm'))
+    except FileNotFoundError as e:
+        return jsonify({'ok': False, 'error': f'tool missing: {e.filename}'})
+
+
+
+
+# ════════════════════════════════════════════════════════════════════════
+# v21 — RADAR SDR LAYERS  (sub-GHz devices, aircraft overhead, RF hunt,
+#        tripwire flashes) — all toggleable from the RADAR tab
+# ════════════════════════════════════════════════════════════════════════
+# One dongle (job "radar", else any free RTL) is time-sliced between the
+# enabled layers; with two dongles, or when the ADS-B job already runs on
+# another radio, layers get their own. Contacts flow into the same radar
+# sweep as Wi-Fi/BLE: sub-GHz devices by RSSI, aircraft at REAL bearing/
+# distance from the GPS fix (with orbit detection + a watchlist), RF hunt
+# puts the Geiger meter on any frequency, tripwire alerts flash the ring.
+
+RSDR = {'layers': set(), 'thread': None, 'stop': False, 'pause': False, 'idle': True,
+        'proc': None, 'cur': '', 'radio': None, 'err': '', 'contacts': {}, 'tracks': {},
+        'since': 0, 'slice': 20}
+RSDR_LOCK = threading.Lock()
+RSDR_SUBGHZ_FREQS = ['433.92M', '315M']        # US: TPMS/remotes live on both
+AIRCRAFT_WATCH = '/opt/tunnel-rat/config/surveillance_aircraft.txt'
+RSDR_MAX_KM = 40.0
+
+def _aircraft_watchlist():
+    d = {}
+    try:
+        with open(AIRCRAFT_WATCH) as f:
+            for line in f:
+                s = line.strip()
+                if not s or s.startswith('#'):
+                    continue
+                parts = s.split(None, 1)
+                d[parts[0].upper()] = parts[1] if len(parts) > 1 else 'watchlist'
+    except OSError:
+        pass
+    return d
+
+def _haversine(lat1, lon1, lat2, lon2):
+    R = 6371.0
+    p1, p2 = _math.radians(lat1), _math.radians(lat2)
+    dp, dl = _math.radians(lat2 - lat1), _math.radians(lon2 - lon1)
+    a = _math.sin(dp / 2) ** 2 + _math.cos(p1) * _math.cos(p2) * _math.sin(dl / 2) ** 2
+    d = 2 * R * _math.asin(min(1, _math.sqrt(a)))
+    y = _math.sin(dl) * _math.cos(p2)
+    x = _math.cos(p1) * _math.sin(p2) - _math.sin(p1) * _math.cos(p2) * _math.cos(dl)
+    brg = (_math.degrees(_math.atan2(y, x)) + 360) % 360
+    return d, brg
+
+def _rsdr_put(c):
+    c['seen'] = time.time()
+    with RSDR_LOCK:
+        RSDR['contacts'][c['id']] = c
+
+def _rsdr_subghz_line(line):
+    try:
+        j = _json.loads(line)
+    except ValueError:
+        return
+    model = str(j.get('model', '?'))
+    did = j.get('id', j.get('sensor_id', j.get('address', '')))
+    cid = f"sg:{model}/{did}" if did != '' else f"sg:{model}/{j.get('channel','')}"
+    rssi = j.get('rssi')
+    try:
+        pct = int(max(5, min(100, round((float(rssi) + 25) / 25 * 100)))) if rssi is not None else 50
+    except (TypeError, ValueError):
+        pct = 50
+    bits = []
+    if 'type' in j and str(j['type']).upper() == 'TPMS':
+        bits.append('TPMS')
+    for k in ('temperature_C', 'humidity', 'pressure_kPa', 'battery_ok', 'button', 'state', 'code'):
+        if k in j:
+            v = j[k]
+            bits.append(f"{k.split('_')[0]}={round(v,1) if isinstance(v,float) else v}")
+    name = f"{model} {did}".strip() if did != '' else model
+    _rsdr_put({'t': 'subghz', 'id': cid, 'name': name[:40], 'sig': pct, 'rssi': rssi,
+               'freq': j.get('freq'), 'extra': ' '.join(bits)[:60], 'tpms': 'TPMS' in bits})
+
+def _rsdr_sbs_pump(port, until):
+    """Read BaseStation (SBS) lines from a dump1090/readsb --net port into
+    RSDR['ac'] until `until` (epoch) or stop/pause. Works with classic
+    dump1090, dump1090-fa and readsb alike (aircraft.json does not)."""
+    import socket as _s
+    try:
+        sock = _s.create_connection(('127.0.0.1', port), timeout=3)
+    except OSError:
+        return False
+    sock.settimeout(1.0)
+    buf = b''
+    try:
+        while time.time() < until and not RSDR['stop'] and not RSDR['pause']:
+            try:
+                chunk = sock.recv(65536)
+            except _s.timeout:
+                continue
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += chunk
+            while b'\n' in buf:
+                line, buf = buf.split(b'\n', 1)
+                p = line.decode('ascii', 'replace').strip().split(',')
+                if len(p) < 11 or p[0] != 'MSG':
+                    continue
+                hexid = p[4].strip().upper()
+                if not hexid:
+                    continue
+                ac = RSDR.setdefault('ac', {}).setdefault(hexid, {'hex': hexid})
+                ac['seen_t'] = time.time()
+                def num(i):
+                    try:
+                        return float(p[i]) if len(p) > i and p[i].strip() else None
+                    except ValueError:
+                        return None
+                if len(p) > 10 and p[10].strip():
+                    ac['flight'] = p[10].strip()
+                for key, i in (('alt_baro', 11), ('gs', 12), ('track', 13), ('lat', 14), ('lon', 15)):
+                    v = num(i)
+                    if v is not None:
+                        ac[key] = v
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+    return True
+
+def _rsdr_fold_ac():
+    """Fold the aircraft state into radar contacts: real bearing/distance when
+    we have a GPS fix, orbit detection from the heading history, watchlist."""
+    fix = _gps_fix()
+    watch = _aircraft_watchlist()
+    now = time.time()
+    n = 0
+    for hexid, a in list(RSDR.get('ac', {}).items()):
+        if now - a.get('seen_t', 0) > 60:
+            if now - a.get('seen_t', 0) > 600:
+                RSDR['ac'].pop(hexid, None)
+            continue
+        n += 1
+        flight = (a.get('flight') or '').strip()
+        lat, lon = a.get('lat'), a.get('lon')
+        alt = a.get('alt_baro')
+        trk = a.get('track')
+        gs = a.get('gs')
+        hist = RSDR['tracks'].setdefault(hexid, [])
+        if isinstance(trk, (int, float)):
+            if not hist or abs(now - hist[-1][0]) > 2:
+                hist.append((now, float(trk)))
+            del hist[:-120]
+        hist[:] = [h for h in hist if now - h[0] < 360]
+        turn = 0.0
+        for i in range(1, len(hist)):
+            d = (hist[i][1] - hist[i - 1][1] + 540) % 360 - 180
+            if abs(d) < 60:
+                turn += d
+        orbit = abs(turn) >= 300 and len(hist) >= 8
+        dist = brg = None
+        if fix and isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
+            dist, brg = _haversine(fix['lat'], fix['lon'], lat, lon)
+        if dist is not None:
+            pct = int(max(5, min(100, round(100 - dist / RSDR_MAX_KM * 95))))
+        else:
+            pct = 30
+        wl = watch.get(hexid) or watch.get(flight.upper())
+        low = isinstance(alt, (int, float)) and alt < 6000
+        tag = []
+        if wl: tag.append('WATCHLIST')
+        if orbit: tag.append('ORBIT' + (' LOW' if low else ''))
+        elif low and not flight: tag.append('LOW no-callsign')
+        name = (flight or hexid) + (f" {int(alt)}ft" if isinstance(alt, (int, float)) else '')
+        _rsdr_put({'t': 'adsb', 'id': 'ac:' + hexid, 'name': name[:40], 'sig': pct, 'hex': hexid,
+                   'flight': flight, 'alt': alt, 'gs': gs, 'track': trk, 'lat': lat, 'lon': lon,
+                   'dist_km': round(dist, 1) if dist is not None else None,
+                   'bearing': round(brg) if brg is not None else None,
+                   'orbit': orbit, 'turn': round(turn), 'watch': wl or '', 'extra': ' '.join(tag),
+                   'alert': bool(wl or orbit)})
+    return n
+
+def _dump1090_cmd(r, sbs_port):
+    """Pick the installed ADS-B decoder and build args that work for it:
+    classic dump1090 (--device-index, has an HTTP server we must move off
+    8080), dump1090-fa (--device) or readsb (--device --device-type)."""
+    dump = _which('readsb', 'dump1090-fa', 'dump1090-mutability', 'dump1090')
+    if not dump:
+        return None
+    try:
+        hp = subprocess.run([dump, '--help'], capture_output=True, text=True, timeout=5)
+        helptext = (hp.stdout or '') + (hp.stderr or '')
+    except Exception:
+        helptext = ''
+    base = os.path.basename(dump)
+    cmd = [dump]
+    if '--device-index' in helptext and '--device ' not in helptext and '--device=' not in helptext:
+        cmd += ['--device-index', str(r['index'])]
+    else:
+        cmd += ['--device', _rtl_dev_arg(r)]
+    if base == 'readsb' or '--device-type' in helptext:
+        cmd += ['--device-type', 'rtlsdr']
+    cmd += ['--net', '--net-sbs-port', str(sbs_port),
+            '--net-ro-port', str(sbs_port - 2), '--net-ri-port', str(sbs_port - 1)]
+    if '--quiet' in helptext:
+        cmd.append('--quiet')          # the original antirez dump1090 has no --quiet
+    if '--net-bo-port' in helptext:
+        cmd += ['--net-bo-port', str(sbs_port + 2)]
+    if '--net-bi-port' in helptext:
+        cmd += ['--net-bi-port', str(sbs_port + 1)]
+    if '--net-http-port' in helptext:
+        cmd += ['--net-http-port', str(sbs_port + 5)]      # classic defaults to 8080 = the dashboard
+    return cmd
+
+def _rsdr_run_slice(layer, r, secs):
+    """Run one layer's decoder on radio r for `secs` seconds (or until stop/pause)."""
+    RSDR['cur'] = layer
+    if layer == 'subghz':
+        if r['kind'] == 'hackrf':
+            dev = ['-d', 'driver=hackrf', '-s', '2000000', '-g', 'LNA=32,VGA=20,AMP=0']
+        else:
+            dev = ['-d', (':' + r['serial']) if r['serial'] else str(r['index'])]
+        freqs = []
+        for f in RSDR_SUBGHZ_FREQS:
+            freqs += ['-f', f]
+        cmd = ['rtl_433', *dev, *freqs, '-H', '10', '-M', 'level', '-M', 'protocol', '-F', 'json']
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, preexec_fn=os.setsid)
+        RSDR['proc'] = proc
+        end = time.time() + secs
+        fd = proc.stdout.fileno()
+        buf = b''
+        while time.time() < end and not RSDR['stop'] and not RSDR['pause'] and proc.poll() is None:
+            rl, _, _ = _select.select([fd], [], [], 0.3)
+            if rl:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                buf += chunk
+                while b'\n' in buf:
+                    line, buf = buf.split(b'\n', 1)
+                    if line.strip().startswith(b'{'):
+                        _rsdr_subghz_line(line.decode('utf-8', 'replace'))
+    elif layer == 'adsb':
+        if r['kind'] != 'rtl':
+            RSDR['err'] = 'ADS-B needs an RTL dongle'
+            time.sleep(2)
+            return
+        cmd = _dump1090_cmd(r, 30013)
+        if not cmd:
+            RSDR['err'] = 'no dump1090/readsb'
+            time.sleep(2)
+            return
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, preexec_fn=os.setsid)
+        RSDR['proc'] = proc
+        end = time.time() + secs
+        time.sleep(1.5)
+        while time.time() < end and not RSDR['stop'] and not RSDR['pause'] and proc.poll() is None:
+            if not _rsdr_sbs_pump(30013, min(end, time.time() + 5)):
+                time.sleep(1)
+            _rsdr_fold_ac()
+        if proc.poll() is not None and time.time() < end - 2:
+            RSDR['err'] = f'{os.path.basename(cmd[0])} exited early (rc {proc.returncode})'
+    _rsdr_kill()
+
+def _rsdr_kill():
+    p = RSDR.get('proc')
+    if p and p.poll() is None:
+        try:
+            os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+            p.wait(timeout=3)
+        except Exception:
+            try:
+                p.kill()
+            except Exception:
+                pass
+    RSDR['proc'] = None
+    RSDR['cur'] = ''
+
+def _rsdr_loop():
+    while not RSDR['stop']:
+        layers = [l for l in ('subghz', 'adsb') if l in RSDR['layers']]
+        # ADS-B already running as a Radio Manager job on its own dongle -> just read it
+        adsb_external = 'adsb' in layers and _job_alive('adsb')
+        if adsb_external:
+            # the Radio Manager's ADS-B job already owns a dongle: tap its SBS feed
+            if _rsdr_sbs_pump(30003, time.time() + (3 if len(layers) > 1 else 20)):
+                _rsdr_fold_ac()
+            layers = [l for l in layers if l != 'adsb']
+        if RSDR['pause'] or not layers:
+            RSDR['idle'] = True
+            time.sleep(0.5)
+            continue
+        r = _radio_for_job('radar')
+        if not r or (r['kind'] == 'hackrf' and not r['ready']):
+            RSDR['err'] = 'no free radio for the SDR layers — assign one to "radar"'
+            RSDR['idle'] = True
+            time.sleep(2)
+            continue
+        RSDR['err'] = ''
+        RSDR['radio'] = r.get('name') or r['product']
+        RSDR['idle'] = False
+        secs = RSDR['slice'] if len(layers) > 1 else 3600
+        for layer in layers:
+            if RSDR['stop'] or RSDR['pause'] or layer not in RSDR['layers']:
+                break
+            try:
+                _rsdr_run_slice(layer, r, secs)
+            except FileNotFoundError as e:
+                RSDR['err'] = f'{e.filename} missing'
+                time.sleep(2)
+            except Exception as e:
+                RSDR['err'] = str(e)[:120]
+                time.sleep(1)
+        RSDR['idle'] = True
+    _rsdr_kill()
+    RSDR['idle'] = True
+
+def _rsdr_ensure():
+    want = bool(RSDR['layers'] & {'subghz', 'adsb'})
+    alive = RSDR['thread'] and RSDR['thread'].is_alive()
+    if want and not alive:
+        RSDR['stop'] = False
+        RSDR['since'] = time.time()
+        t = threading.Thread(target=_rsdr_loop, daemon=True)
+        RSDR['thread'] = t
+        t.start()
+    elif not want and alive:
+        RSDR['stop'] = True
+        _rsdr_kill()
+
+def _rsdr_state():
+    return {'layers': sorted(RSDR['layers']), 'running': bool(RSDR['thread'] and RSDR['thread'].is_alive()),
+            'cur': RSDR['cur'], 'radio': RSDR['radio'], 'err': RSDR['err'],
+            'adsb_job': _job_alive('adsb'), 'tripwire': bool(TW['thread'] and TW['thread'].is_alive())}
+
+@app.route('/api/radar/sdr', methods=['GET', 'POST'])
+@require_api_key
+def api_radar_sdr():
+    if request.method == 'POST':
+        b = request.get_json(silent=True) or {}
+        layers = {l for l in (b.get('layers') or []) if l in ('subghz', 'adsb', 'rf')}
+        RSDR['layers'] = layers
+        _rsdr_ensure()
+        if 'rf' in layers and not (TW['thread'] and TW['thread'].is_alive()):
+            pass   # tripwire is armed from the RADIO tab; the radar just listens
+        log(f'Radar SDR layers: {", ".join(sorted(layers)) or "off"}')
+    return jsonify({'ok': True, **_rsdr_state()})
+
+def _rsdr_contacts(types, max_age=90):
+    now = time.time()
+    out = []
+    with RSDR_LOCK:
+        for c in list(RSDR['contacts'].values()):
+            if c['t'] in types and now - c['seen'] <= max_age:
+                d = dict(c)
+                d['age'] = int(now - c['seen'])
+                out.append(d)
+    return out
+
+@app.route('/api/radar/rfhunt')
+@require_api_key
+def api_radar_rfhunt():
+    """RSSI on one frequency for the hunt meter: pauses the SDR layer worker,
+    takes a ~0.7 s narrow rtl_power / hackrf_sweep reading, resumes."""
+    try:
+        mhz = float(request.args.get('mhz', '0'))
+    except ValueError:
+        return jsonify({'ok': False, 'error': 'mhz'})
+    if not (0.5 <= mhz <= 6000):
+        return jsonify({'ok': False, 'error': 'frequency 0.5–6000 MHz'})
+    r = _radio_for_job('radar') or _radio_for_job('free')
+    if not r:
+        return jsonify({'ok': False, 'error': 'no free radio'})
+    RSDR['pause'] = True
+    try:
+        for _ in range(30):
+            if RSDR['idle']:
+                break
+            time.sleep(0.1)
+        _rsdr_kill()
+        tmp = '/tmp/tr_rfhunt.csv'
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        if r['kind'] == 'rtl':
+            cmd = ['rtl_power', '-d', _rtl_dev_arg(r), '-f', f'{mhz-0.15:.4f}M:{mhz+0.15:.4f}M:5k', '-g', '28', '-i', '0.5', '-1', tmp]
+        else:
+            if not r['ready']:
+                return jsonify({'ok': False, 'error': 'PortaPack not in SDR mode'})
+            _hrf_live_stop()
+            lo = max(1, int(mhz) - 1)
+            cmd = ['hackrf_sweep', '-f', f'{lo}:{lo+2}', '-w', '5000', '-l', '24', '-g', '20', '-1', '-r', tmp]
+        try:
+            subprocess.run(cmd, capture_output=True, timeout=8)
+        except FileNotFoundError:
+            return jsonify({'ok': False, 'error': f'{cmd[0]} missing'})
+        except subprocess.TimeoutExpired:
+            return jsonify({'ok': True, 'found': False, 'signal': 0})
+        best, floor_vals = None, []
+        try:
+            with open(tmp) as f:
+                for line in f:
+                    p = line.strip().split(',')
+                    if len(p) < 7:
+                        continue
+                    low, step = float(p[2]), float(p[4])
+                    for i, v in enumerate(p[6:]):
+                        fv = low + (i + 0.5) * step
+                        try:
+                            val = float(v)
+                        except ValueError:
+                            continue
+                        if not _math.isfinite(val):
+                            continue
+                        floor_vals.append(val)
+                        if abs(fv - mhz * 1e6) <= 12500:
+                            best = val if best is None else max(best, val)
+        except OSError:
+            pass
+        if best is None:
+            return jsonify({'ok': True, 'found': False, 'signal': 0})
+        floor_vals.sort()
+        floor = floor_vals[len(floor_vals) // 2] if floor_vals else best - 20
+        snr = best - floor
+        pct = int(max(0, min(100, round(snr / 45 * 100))))
+        return jsonify({'ok': True, 'found': snr > 3, 'signal': pct, 'rssi': round(best, 1), 'snr': round(snr, 1),
+                        'radio': r.get('name') or r['product']})
+    finally:
+        RSDR['pause'] = False
+
+@app.route('/api/radar/aircraft/watch', methods=['GET', 'POST'])
+@require_api_key
+def api_radar_aircraft_watch():
+    if request.method == 'POST':
+        b = request.get_json(silent=True) or {}
+        key = (b.get('id') or '').strip().upper()[:12]
+        if not re.fullmatch(r'[A-Z0-9-]{3,12}', key):
+            return jsonify({'ok': False, 'error': 'ICAO hex (e.g. A1B2C3) or callsign/N-number'})
+        d = _aircraft_watchlist()
+        if b.get('remove'):
+            d.pop(key, None)
+        else:
+            d[key] = (b.get('label') or 'watchlist')[:40]
+        os.makedirs(os.path.dirname(AIRCRAFT_WATCH), exist_ok=True)
+        with open(AIRCRAFT_WATCH, 'w') as f:
+            f.write('# ICAO hex or callsign/N-number, then a label. One per line.\n')
+            for k, v in sorted(d.items()):
+                f.write(f'{k}\t{v}\n')
+    return jsonify({'ok': True, 'watch': [{'id': k, 'label': v} for k, v in sorted(_aircraft_watchlist().items())]})
+
+
+
 # ─── HTML ─────────────────────────────────────────────────────────────
 
 # ════════════════════════════════════════════════════════════════════════
@@ -4073,6 +5714,25 @@ html,body{max-width:100%;overflow-x:hidden}
   #rat-zone{min-height:200px}
   #xterm-host{height:70vh;min-height:180px}
 }
+
+  /* ===== FIELD MODE · readability facelift (Option C) — whole UI =====
+     Legible mono + real size/contrast hierarchy + roomier tap targets.
+     Sizes/spacing are theme-independent; the color vars are defaults the
+     THEME tab can still override. Last in the sheet, so it wins the cascade. */
+  :root{
+    --bg:#000; --red:#ff4d4d; --dred:#e23a3a; --xred:#ff9a9a;
+    --sec:#ff7a7a; --tabc:#ff6a6a; --border:#6e2222; --dim:#8a3a3a; --ddim:#280a0a;
+  }
+  body{ font-family:"DejaVu Sans Mono","JetBrains Mono","Roboto Mono",ui-monospace,monospace;
+        font-size:15px; line-height:1.5; }
+  .section-label{ font-size:11px; color:#e8938c; letter-spacing:.12em; margin:14px 0 7px; }
+  .dim{ color:#c87d78; }
+  .panel-title{ font-size:13.5px; color:var(--xred); padding-bottom:6px; margin-bottom:12px; }
+  .tab-btn{ font-size:13px; padding:10px 16px; letter-spacing:.04em; }
+  .tab-btn.active{ box-shadow:0 0 12px rgba(255,80,80,.55); }
+  .tool-btn{ font-size:13.5px; padding:12px 12px; min-height:46px; color:var(--xred); }
+  .tool-btn .icon{ font-size:1.15em; }
+  #statusbar{ font-size:12px; padding:7px 16px; }
 </style>
 </head>
 <body>
@@ -4320,6 +5980,88 @@ for structured OSINT"><span class="icon">🕵️</span>Recon-ng Info</button>
     </div>
 
     <div class="tab-content" id="left-radio">
+      <div class="panel-title">RADIO MANAGER</div>
+      <div style="font-size:.7em;color:var(--dim);line-height:1.5;margin-bottom:6px">
+        Every attached radio gets a job. NooElec dongles do the always-on work (ADS-B, rtl_433, P25);
+        the PortaPack only leaves Mayhem for wideband jobs.
+      </div>
+      <div id="rm-list" class="wbox" style="font-size:.72em">checking…</div>
+      <div style="display:flex;gap:6px;margin:6px 0">
+        <button class="tool-btn" style="width:auto;margin:0" onclick="rmRefresh()"><span class="icon">🔄</span>Refresh</button>
+        <button class="tool-btn" style="width:auto;margin:0" onclick="rmSetSerial()" data-tip="Burn a name into the dongle's EEPROM
+(rtl_eeprom -s) so NANO3 / SMARTV5 keep
+their jobs. Replug afterwards.">🏷 Set dongle serial</button>
+      </div>
+      <div class="section-label">ALWAYS-ON JOBS</div>
+      <div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:6px">
+        <button class="tool-btn" style="width:auto;margin:0;padding:4px 8px" onclick="rmJob('adsb','start')">✈ ADS-B start</button>
+        <button class="tool-btn" style="width:auto;margin:0;padding:4px 8px" onclick="rmJob('adsb','stop')">■</button>
+        <button class="tool-btn" style="width:auto;margin:0;padding:4px 8px" onclick="rmAircraft()">✈ aircraft list</button>
+      </div>
+      <div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:6px;align-items:center">
+        <select id="rm-ism-freq" style="background:var(--card);border:1px solid var(--border);color:var(--sec);padding:4px;font-family:inherit;font-size:.74em">
+          <option value="433.92M">433.92</option><option value="315M">315</option><option value="915M">915</option><option value="868M">868</option>
+        </select>
+        <button class="tool-btn" style="width:auto;margin:0;padding:4px 8px" onclick="rmJob('ism','start')">📡 rtl_433 live</button>
+        <button class="tool-btn" style="width:auto;margin:0;padding:4px 8px" onclick="rmJob('ism','stop')">■</button>
+        <button class="tool-btn" style="width:auto;margin:0;padding:4px 8px" onclick="rmIsmRecent()">📋 decoded</button>
+      </div>
+      <div class="section-label">EMS / FIRE DISPATCH — ONE TAP</div>
+      <div style="display:flex;gap:4px;margin-bottom:4px">
+        <button class="tool-btn" style="flex:1;margin:0" onclick="rmEms('start')" data-tip="Baltimore County fire/EMS dispatch
+simulcast on 46.460 MHz analog FM —
+no trunking needed. Needs a NooElec.">🚑 Listen 46.460 (BCo dispatch)</button>
+        <button class="tool-btn" style="width:auto;margin:0" onclick="rmEms('stop')">■</button>
+      </div>
+      <div style="display:flex;gap:4px;margin-bottom:8px;align-items:center;font-size:.72em;color:var(--dim)">
+        <input id="rm-fm-freq" value="462.5625M" class="winput" style="flex:none;width:90px">
+        <select id="rm-fm-mode" style="background:var(--card);border:1px solid var(--border);color:var(--sec);padding:3px;font-family:inherit;font-size:1em"><option value="nbfm">NBFM</option><option value="wbfm">WBFM</option></select>
+        <button class="tool-btn" style="width:auto;margin:0;padding:4px 8px" onclick="rmFm()">▶ speaker</button>
+      </div>
+
+      <div class="panel-title" style="margin-top:12px">P25 TRUNKING</div>
+      <div id="trunk-state" class="wbox" style="font-size:.72em">checking…</div>
+      <div style="font-size:.7em;color:var(--dim);line-height:1.5;margin:4px 0 6px">
+        Baltimore County P25 (sysid 389 · WACN BEE00 · NAC 381/382 · 800 MHz). Fire/EMS = TG 9450 + 9458/9468.
+        Control channel(s) in MHz, comma-separated — run CC HUNT if you don't have them.
+      </div>
+      <div style="display:flex;gap:4px;margin-bottom:6px">
+        <input id="trunk-cc" class="winput" placeholder="control channel MHz, e.g. 858.0125, 859.2375">
+        <button class="tool-btn" style="width:auto;margin:0" onclick="trunkSaveCC()">save</button>
+      </div>
+      <div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:6px">
+        <button class="tool-btn" style="width:auto;margin:0;padding:4px 8px" onclick="trunkHunt()" data-tip="Sweep 851–869 MHz a few times and
+list the steady carriers — those are
+the control channels.">🔍 CC HUNT</button>
+        <button class="tool-btn" style="width:auto;margin:0;padding:4px 8px" onclick="trunkStart('sdrtrunk')">▶ SDRTrunk</button>
+        <button class="tool-btn" style="width:auto;margin:0;padding:4px 8px" onclick="trunkStart('op25')">▶ OP25 headless</button>
+        <button class="tool-btn" style="width:auto;margin:0;padding:4px 8px" onclick="trunkStop()">■</button>
+      </div>
+
+      <div class="panel-title" style="margin-top:12px">TRIPWIRE</div>
+      <div id="tw-state" class="wbox" style="font-size:.72em">checking…</div>
+      <div style="font-size:.7em;color:var(--dim);line-height:1.5;margin:4px 0 6px">
+        Background sweep; a watched frequency jumping above its baseline logs a GPS-tagged alert.
+        RTL = ≤2 MHz span · HackRF (SDR mode) = any span.
+      </div>
+      <div id="tw-watch" style="display:flex;flex-direction:column;gap:3px;margin-bottom:6px"></div>
+      <div style="display:flex;gap:4px;margin-bottom:6px;align-items:center;font-size:.72em;color:var(--dim)">
+        <select id="tw-preset" style="flex:1;min-width:0;background:var(--card);border:1px solid var(--border);color:var(--sec);padding:4px;font-family:inherit;font-size:1em"></select>
+        <button class="tool-btn" style="width:auto;margin:0;padding:4px 8px" onclick="twAddPreset()">＋</button>
+      </div>
+      <div style="display:flex;gap:4px;margin-bottom:6px;align-items:center;font-size:.72em;color:var(--dim)">
+        <input id="tw-mhz" class="winput" placeholder="MHz" style="flex:none;width:74px">
+        <input id="tw-bw" class="winput" placeholder="kHz" value="12.5" style="flex:none;width:48px">
+        <input id="tw-label" class="winput" placeholder="label">
+        <button class="tool-btn" style="width:auto;margin:0;padding:4px 8px" onclick="twAddCustom()">＋</button>
+      </div>
+      <div style="display:flex;gap:4px;margin-bottom:6px;align-items:center;font-size:.72em;color:var(--dim)">
+        thr <input id="tw-thr" class="winput" value="12" style="flex:none;width:40px">dB
+        <button class="tool-btn" style="flex:1;margin:0" onclick="twStart()">▶ ARM</button>
+        <button class="tool-btn" style="width:auto;margin:0" onclick="twStop()">■</button>
+        <button class="tool-btn" style="width:auto;margin:0" onclick="twAlerts()">📋</button>
+      </div>
+
       <div class="panel-title">BLUETOOTH</div>
       <button class="tool-btn" onclick="run('ble-audit-list')"><span class="icon">📋</span>BLE Audit Log</button>
       <div class="section-label">PICOCAL COMPANION</div>
@@ -4519,6 +6261,48 @@ GPS-tagged .txt sidecar."><span class="icon">⏺</span>Record IQ → FILES</butt
         Uses the HackRF in SDR mode, otherwise the RTL dongle.
       </div>
 
+
+      <div class="panel-title" style="margin-top:12px">SD CARD — PULL OVER SERIAL</div>
+      <div style="font-size:.7em;color:var(--dim);line-height:1.5;margin-bottom:6px">
+        Mayhem mode. Browse the PortaPack's SD and pull logs/captures into FILES → portapack/sd
+        (wardrive/recon logs also land in the wardrive map folder). Slow serial link: fine for logs, use sd_over_usb for big IQ files.
+      </div>
+      <div style="display:flex;gap:4px;margin-bottom:4px">
+        <input id="ppsd-path" class="winput" value="/" onkeydown="if(event.key==='Enter')ppSdLs()">
+        <button class="tool-btn" style="width:auto;margin:0" onclick="ppSdLs()">ls</button>
+        <button class="tool-btn" style="width:auto;margin:0" onclick="ppSdUp()">↑</button>
+      </div>
+      <div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:4px">
+        <button class="tool-btn" style="width:auto;margin:0;padding:3px 7px" onclick="ppSdLs('/WARDRIVE')">WARDRIVE</button>
+        <button class="tool-btn" style="width:auto;margin:0;padding:3px 7px" onclick="ppSdLs('/CAPTURES')">CAPTURES</button>
+        <button class="tool-btn" style="width:auto;margin:0;padding:3px 7px" onclick="ppSdLs('/LOGS')">LOGS</button>
+        <button class="tool-btn" style="width:auto;margin:0;padding:3px 7px" onclick="ppSdLs('/APPS')">APPS</button>
+        <button class="tool-btn" style="width:auto;margin:0;padding:3px 7px" onclick="ppSdLs('/SCREENSHOTS')">SCREENSHOTS</button>
+      </div>
+      <div id="ppsd-list" style="display:flex;flex-direction:column;gap:2px;margin-bottom:8px;max-height:220px;overflow:auto;font-size:.7em"></div>
+
+      <div class="panel-title" style="margin-top:12px">NETWORK SHARE — SOAPY REMOTE</div>
+      <div id="share-state" class="wbox" style="font-size:.72em">checking…</div>
+      <div style="font-size:.7em;color:var(--dim);line-height:1.5;margin:4px 0 6px">
+        Serves every attached SDR (HackRF in SDR mode, the NooElecs) over WiFi so the NanoPi hub or a laptop can use them as its own radio.
+      </div>
+      <div style="display:flex;gap:6px;margin-bottom:6px">
+        <button class="tool-btn" style="flex:1;margin:0" onclick="shareToggle(true)">▶ Share radios</button>
+        <button class="tool-btn" style="width:auto;margin:0" onclick="shareToggle(false)">■</button>
+      </div>
+
+      <div class="panel-title" style="margin-top:12px">FIRMWARE — BACKUP / FLASH</div>
+      <div style="font-size:.7em;color:var(--dim);line-height:1.5;margin-bottom:6px">
+        SDR mode. <b>Back up first.</b> Fetch pulls the latest release .bin from GitHub into /opt/tunnel-rat/firmware.
+        H4M Pro = OSSL fork; plain H2/H4 = upstream Mayhem.
+      </div>
+      <div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:6px">
+        <button class="tool-btn" style="width:auto;margin:0;padding:4px 8px" onclick="fwBackup()">💾 Backup current</button>
+        <button class="tool-btn" style="width:auto;margin:0;padding:4px 8px" onclick="fwFetch('ossl')">⬇ OSSL latest</button>
+        <button class="tool-btn" style="width:auto;margin:0;padding:4px 8px" onclick="fwFetch('mayhem')">⬇ Mayhem latest</button>
+        <button class="tool-btn" style="width:auto;margin:0;padding:4px 8px" onclick="fwList()">🔄</button>
+      </div>
+      <div id="fw-list" style="display:flex;flex-direction:column;gap:2px;margin-bottom:8px;font-size:.7em"></div>
       <div class="panel-title" style="margin-top:12px">MDK GPS — OVER WIFI</div>
       <div id="mdk-gps" class="wbox">checking…</div>
       <div style="font-size:.7em;color:var(--dim);line-height:1.5">
@@ -4883,10 +6667,23 @@ IP mappings on the LAN"><span class="icon">📋</span>ARP Table</button>
 
     <div class="tab-content" id="left-radar">
       <div class="panel-title">RADAR — all adapters</div>
-      <div style="font-size:.72em;color:var(--dim);margin-bottom:10px">One sweep over every nearby signal your radios can see. Closer to center = stronger. Tap a contact to hunt it (Wi-Fi or BLE); tap 🔒 to mark it safe — unknown devices ring amber. ×N = times seen this session, so repeat trackers stand out.</div>
+      <div style="font-size:.72em;color:var(--dim);margin-bottom:10px">One sweep over every nearby signal your radios can see. Closer to center = stronger (aircraft: real bearing + distance, north up). Tap a contact to hunt it; tap 🔒 to mark it safe — unknown devices ring amber. ×N = times seen this session, so repeat trackers (and repeat TPMS = a car following you) stand out.</div>
       <div class="section-label">SIGNALS</div>
       <label style="display:flex;align-items:center;gap:6px;font-size:.8em;margin-bottom:5px;cursor:pointer"><input type="checkbox" id="rt-wifi" checked onchange="radarKick()"> <span style="color:#33ff66">● Wi-Fi</span> <span id="rc-wifi" style="color:var(--dim);margin-left:auto">0</span></label>
       <label style="display:flex;align-items:center;gap:6px;font-size:.8em;margin-bottom:5px;cursor:pointer"><input type="checkbox" id="rt-ble" onchange="radarKick()"> <span style="color:#3aa0ff">● BLE</span> <span id="rc-ble" style="color:var(--dim);margin-left:auto">0</span></label>
+      <div class="section-label">SDR LAYERS</div>
+      <label style="display:flex;align-items:center;gap:6px;font-size:.8em;margin-bottom:5px;cursor:pointer" title="rtl_433 on 433.92/315 MHz — TPMS tire sensors, remotes, door sensors, weather stations"><input type="checkbox" id="rt-subghz" onchange="radarSdrToggle()"> <span style="color:#ff4fd8">● Sub-GHz devices</span> <span id="rc-subghz" style="color:var(--dim);margin-left:auto">0</span></label>
+      <label style="display:flex;align-items:center;gap:6px;font-size:.8em;margin-bottom:5px;cursor:pointer" title="ADS-B 1090 MHz — plotted at real bearing/distance from the GPS fix; circling aircraft flagged"><input type="checkbox" id="rt-adsb" onchange="radarSdrToggle()"> <span style="color:#33e0ff">▲ Aircraft overhead</span> <span id="rc-adsb" style="color:var(--dim);margin-left:auto">0</span></label>
+      <label style="display:flex;align-items:center;gap:6px;font-size:.8em;margin-bottom:5px;cursor:pointer" title="Tripwire hits (armed on the RADIO tab) flash the ring and show as RF contacts"><input type="checkbox" id="rt-rf" onchange="radarSdrToggle()"> <span style="color:#ff3333">◉ RF tripwire</span> <span id="rc-rf" style="color:var(--dim);margin-left:auto">0</span></label>
+      <div id="radar-sdr-status" style="font-size:.66em;color:var(--dim);margin-bottom:6px">SDR layers off</div>
+      <div style="display:flex;gap:4px;margin-bottom:6px;align-items:center;font-size:.72em;color:var(--dim)">
+        <input id="rf-hunt-mhz" class="winput" placeholder="MHz" value="462.5625" style="flex:none;width:82px" onkeydown="if(event.key==='Enter')radarRfHunt()">
+        <button class="tool-btn" style="flex:1;margin:0" onclick="radarRfHunt()" title="Geiger meter on any frequency — bug sweep / find a transmitter">◎ RF HUNT</button>
+      </div>
+      <details style="margin-bottom:6px"><summary style="font-size:.66em;color:var(--dim);cursor:pointer">Aircraft watchlist (ICAO hex / callsign)</summary>
+        <div style="display:flex;gap:4px;margin:4px 0"><input id="acw-id" class="winput" placeholder="A1B2C3 or N123AB" style="flex:1"><input id="acw-label" class="winput" placeholder="label" style="flex:1"><button class="tool-btn" style="width:auto;margin:0;padding:3px 7px" onclick="acwAdd()">＋</button></div>
+        <div id="acw-list" style="font-size:.66em;color:var(--dim)"></div>
+      </details>
       <div class="section-label">SWEEP</div>
       <div style="display:flex;gap:4px;margin-bottom:6px">
         <button class="tool-btn" style="margin:0;width:auto" onclick="radarKick()"><span class="icon">🔄</span>Rescan</button>
@@ -5094,7 +6891,7 @@ IP mappings on the LAN"><span class="icon">📋</span>ARP Table</button>
 <div id="tooltip-box"></div>
 <div id="tooltip-box" style="position:fixed;background:var(--card);border:1px solid var(--dred);color:var(--xred);padding:8px 12px;font-size:.75em;white-space:pre-line;z-index:9999;border-radius:2px;pointer-events:none;max-width:220px;line-height:1.6;box-shadow:0 0 16px var(--red)55;display:none;font-family:monospace"></div>
 <div id="statusbar">
-  <span><span id="live-dot"></span>TUNNEL R.A.T. v14 — cyberchuck01</span>
+  <span><span id="live-dot"></span>TUNNEL R.A.T. v21 — cyberchuck01</span>
   <span id="sb-time"></span>
   <span>■ LIVE</span>
 </div>
@@ -6640,21 +8437,39 @@ function radioMode(){
 
 // ---- RADAR — one sweep over every adapter's signals ----
 let _radar={raf:null,poll:null,ang:0,paused:false,seen:{},sig:[],safe:new Set()};
-function radarTypes(){ let t=[]; const w=document.getElementById('rt-wifi'),b=document.getElementById('rt-ble');
-  if(w&&w.checked)t.push('wifi'); if(b&&b.checked)t.push('ble'); return t; }
+function radarTypes(){ let t=[];
+  [['rt-wifi','wifi'],['rt-ble','ble'],['rt-subghz','subghz'],['rt-adsb','adsb'],['rt-rf','rf']].forEach(([id,k])=>{ const e=document.getElementById(id); if(e&&e.checked) t.push(k); });
+  return t; }
+const RADAR_COLOR={wifi:'#33ff66',ble:'#3aa0ff',subghz:'#ff4fd8',adsb:'#33e0ff',rf:'#ff3333'};
+const RADAR_RGB={wifi:'51,255,102',ble:'58,160,255',subghz:'255,79,216',adsb:'51,224,255',rf:'255,51,51'};
+let _radarFlash=[];   // {ang,t0}
+let _radarSince=0;
+function radarSdrToggle(){
+  const layers=radarTypes().filter(t=>['subghz','adsb','rf'].includes(t));
+  fetch('/api/radar/sdr',{method:'POST',headers:{'X-API-Key':TR_KEY,'Content-Type':'application/json'},body:JSON.stringify({layers})}).then(r=>r.json()).then(radarSdrPaint).catch(()=>{});
+  radarKick();
+}
+function radarSdrPaint(d){
+  const el=document.getElementById('radar-sdr-status'); if(!el||!d) return;
+  if(!d.layers||!d.layers.length){ el.textContent='SDR layers off'; return; }
+  let h=d.layers.join(' + ');
+  if(d.running) h+=' · '+(d.cur?('decoding '+d.cur):'idle')+(d.radio?(' on '+d.radio):'');
+  if(d.adsb_job) h+=' · ADS-B job feeding';
+  if(d.layers.includes('rf')) h+=d.tripwire?' · tripwire armed':' · <span style="color:#ffae33">arm the tripwire on the RADIO tab</span>';
+  if(d.err) h+='<br><span style="color:#ff5544">'+esc(d.err)+'</span>';
+  el.innerHTML=h;
+}
 function radarAngle(id){ let h=0; for(let i=0;i<id.length;i++){h=(h*31+id.charCodeAt(i))>>>0;} return (h%3600)/3600*Math.PI*2; }
 function radarCounts(){
-  const w=_radar.sig.filter(s=>s.t==='wifi').length, b=_radar.sig.filter(s=>s.t==='ble').length;
-  const ew=document.getElementById('rc-wifi'), eb=document.getElementById('rc-ble');
-  if(ew)ew.textContent=w; if(eb)eb.textContent=b;
+  ['wifi','ble','subghz','adsb','rf'].forEach(t=>{ const e=document.getElementById('rc-'+t); if(e) e.textContent=_radar.sig.filter(s=>s.t===t).length; });
 }
 function radarRenderList(){
   const el=document.getElementById('radar-list'); if(!el) return;
   const types=radarTypes();
   const rows=_radar.sig.filter(s=>types.includes(s.t)).sort((a,b)=>(b.sig||0)-(a.sig||0)).slice(0,40);
   el.innerHTML=rows.map(s=>{
-    const c=s.t==='wifi'?'#33ff66':'#3aa0ff';
-    const sig=s.sig!=null?(s.sig+'%'):'ble';
+    const c=RADAR_COLOR[s.t]||'#ccc';
+    const sig=s.t==='adsb'?(s.dist_km!=null?(s.dist_km+' km'):(s.sig+'%')):(s.sig!=null?(s.sig+'%'):'ble');
     const on=_radar.hunt&&_radar.hunt.id===s.id;
     const safe=_radar.safe.has(s.id);
     const cnt=s.count||1;
@@ -6662,7 +8477,7 @@ function radarRenderList(){
     return '<div onclick="radarHunt(\''+idj+'\')" title="Tap to hunt this device" style="display:flex;gap:6px;align-items:center;padding:6px 2px;cursor:pointer;border-bottom:1px solid rgba(255,255,255,0.05);'+(on?'background:#1a1400;':'')+'">'
       +'<span title="'+(safe?'safe — tap to unmark':'unknown — tap to mark safe')+'" onclick="event.stopPropagation();radarSafeToggle(\''+idj+'\')" style="cursor:pointer;padding:2px 6px;color:'+(safe?'#33ff66':'#ffae33')+'">'+(safe?'🔒':'⚠')+'</span>'
       +'<span style="color:'+c+'">'+(on?'◎':'●')+'</span>'
-      +'<span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap'+(safe?'':';color:#ffd9a0')+'">'+esc(s.name)+'</span>'
+      +'<span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap'+(safe?'':';color:#ffd9a0')+(s.alert?';color:#ff5544':'')+'">'+esc(s.name)+(s.extra?' <span style="color:var(--dim)">'+esc(s.extra)+'</span>':'')+'</span>'
       +'<span style="color:var(--dim)" title="times detected this session">×'+cnt+'</span>'
       +'<span style="color:var(--dim);min-width:34px;text-align:right">'+sig+'</span>'
       +'</div>';
@@ -6697,11 +8512,16 @@ function radarKick(){
   if(_radar.busy) return;              // don't stack scans — let the last one finish
   _radar.busy=true;
   if(st)st.textContent='scanning '+types.join('+')+'…';
-  fetch('/api/radar/scan?types='+types.join(','),{headers:{'X-API-Key':TR_KEY}}).then(r=>r.json()).then(d=>{
+  fetch('/api/radar/scan?types='+types.join(',')+'&since='+_radarSince,{headers:{'X-API-Key':TR_KEY}}).then(r=>r.json()).then(d=>{
     if(!d.ok){ if(st)st.textContent='scan failed'; return; }
     const now=Date.now();
-    (d.signals||[]).forEach(s=>{ s.ang=radarAngle(s.id); s.seen=now; _radar.seen[s.id]=s; });
-    _radar.sig=Object.values(_radar.seen).filter(s=>now-s.seen<30000);
+    if(d.now) _radarSince=d.now;
+    (d.alerts||[]).forEach(a=>{ _radarFlash.push({ang:radarAngle('rf:'+a.key), t0:now, label:(a.label||a.mhz)+' +'+a.delta+'dB'}); });
+    (d.signals||[]).forEach(s=>{
+      s.ang=(s.t==='adsb'&&s.bearing!=null)?((s.bearing-90)*Math.PI/180):radarAngle(s.id);
+      s.seen=now-((s.age||0)*1000); _radar.seen[s.id]=s; });
+    _radar.sig=Object.values(_radar.seen).filter(s=>now-s.seen<(s.t==='adsb'?90000:(s.t==='subghz'?60000:30000)));
+    if(d.sdr) radarSdrPaint(d.sdr);
     radarCounts(); radarRenderList(); radarWatch();
     if(st)st.textContent=_radar.sig.length+' contacts · '+new Date().toLocaleTimeString();
   }).catch(()=>{ if(st)st.textContent='scan error'; }).finally(()=>{ _radar.busy=false; });
@@ -6721,6 +8541,22 @@ function radarDraw(){
   ctx.save(); ctx.beginPath(); ctx.moveTo(cx,cy); ctx.arc(cx,cy,R,a-0.38,a); ctx.closePath(); ctx.fillStyle=g; ctx.fill(); ctx.restore();
   ctx.strokeStyle='rgba(51,255,102,0.6)'; ctx.beginPath(); ctx.moveTo(cx,cy); ctx.lineTo(cx+Math.cos(a)*R,cy+Math.sin(a)*R); ctx.stroke();
   const types=radarTypes();
+  // north marker + range rings in km when aircraft are on (real geometry)
+  if(types.includes('adsb')){
+    ctx.fillStyle='rgba(51,224,255,0.55)'; ctx.font='10px monospace'; ctx.textBaseline='top';
+    ctx.fillText('N',cx-3,cy-R-14);
+    for(let i=1;i<=4;i++){ ctx.fillText(Math.round(40*i/4)+'km',cx+3,cy-R*i/4*0.9-8+2); }
+  }
+  // tripwire ring flashes
+  const nowMs=Date.now();
+  _radarFlash=_radarFlash.filter(f=>nowMs-f.t0<2500);
+  _radarFlash.forEach(f=>{
+    const k=(nowMs-f.t0)/2500;
+    ctx.strokeStyle='rgba(255,51,51,'+(0.9*(1-k))+')'; ctx.lineWidth=3*(1-k)+1;
+    ctx.beginPath(); ctx.arc(cx,cy,R*(0.15+0.85*k),0,Math.PI*2); ctx.stroke();
+    if(k<0.6){ ctx.fillStyle='rgba(255,51,51,'+(1-k)+')'; ctx.font='bold 12px monospace'; ctx.textBaseline='middle';
+      ctx.fillText('◉ '+f.label, cx+Math.cos(f.ang)*R*0.5+8, cy+Math.sin(f.ang)*R*0.5); }
+  });
   _radar.sig.forEach(s=>{
     if(!types.includes(s.t)) return;
     const sig=(s.sig!=null)?s.sig:45;
@@ -6728,7 +8564,40 @@ function radarDraw(){
     const x=cx+Math.cos(s.ang)*rad, y=cy+Math.sin(s.ang)*rad;
     s._x=x; s._y=y;
     let da=Math.abs(((s.ang-a+Math.PI*3)%(Math.PI*2))-Math.PI);
-    const fresh=Math.max(0,1-da/0.9), base=s.t==='wifi'?'51,255,102':'58,160,255';
+    const fresh=Math.max(0,1-da/0.9), base=RADAR_RGB[s.t]||'200,200,200';
+    if(s.t==='adsb'){
+      // aircraft: triangle pointed along its track (north up), always visible
+      const tr=((s.track!=null?s.track:0)-90)*Math.PI/180;
+      ctx.save(); ctx.translate(x,y); ctx.rotate(tr);
+      ctx.fillStyle='rgba('+base+','+(0.6+0.4*fresh)+')';
+      ctx.beginPath(); ctx.moveTo(7,0); ctx.lineTo(-5,4.5); ctx.lineTo(-3,0); ctx.lineTo(-5,-4.5); ctx.closePath(); ctx.fill();
+      ctx.restore();
+      if(s.orbit||s.watch){
+        const pulse=0.5+0.5*Math.sin(nowMs/180);
+        ctx.strokeStyle=s.watch?'rgba(255,51,51,'+(0.5+0.5*pulse)+')':'rgba(255,174,51,'+(0.5+0.5*pulse)+')'; ctx.lineWidth=2;
+        ctx.beginPath(); ctx.arc(x,y,11+3*pulse,0,Math.PI*2); ctx.stroke();
+        ctx.font='bold 10px monospace'; ctx.textBaseline='middle'; ctx.fillStyle=s.watch?'#ff5544':'#ffae33';
+        ctx.fillText(s.watch?('WATCH '+(s.flight||s.hex)):('ORBIT '+(s.flight||s.hex)), x+14, y+12);
+      }
+      ctx.font='9px monospace'; ctx.textBaseline='middle'; ctx.fillStyle='rgba('+base+',0.8)';
+      ctx.fillText((s.flight||s.hex)+(s.alt!=null?' '+Math.round(s.alt/100)+'':''), x+9, y-1);
+      if(_radar.hunt && _radar.hunt.id===s.id){ ctx.strokeStyle='rgba(255,204,51,0.95)'; ctx.lineWidth=2; ctx.beginPath(); ctx.arc(x,y,12,0,Math.PI*2); ctx.stroke(); }
+      return;
+    }
+    if(s.t==='rf'){
+      // RF tripwire hit: red burst that fades with the alert's age
+      const age=Math.min(1,(nowMs-s.seen)/45000);
+      ctx.strokeStyle='rgba(255,51,51,'+(0.9*(1-age)+0.1)+')'; ctx.lineWidth=2;
+      ctx.beginPath(); ctx.arc(x,y,5+6*age,0,Math.PI*2); ctx.stroke();
+      ctx.fillStyle='rgba(255,51,51,'+(0.8*(1-age)+0.1)+')'; ctx.beginPath(); ctx.arc(x,y,3,0,Math.PI*2); ctx.fill();
+      ctx.font='9px monospace'; ctx.textBaseline='middle'; ctx.fillText(s.name.slice(0,22), x+9, y);
+      return;
+    }
+    if(s.t==='subghz' && s.tpms){
+      // TPMS = a vehicle: small diamond instead of a dot
+      ctx.fillStyle='rgba('+base+','+(0.5+0.5*fresh)+')';
+      ctx.beginPath(); ctx.moveTo(x,y-5); ctx.lineTo(x+5,y); ctx.lineTo(x,y+5); ctx.lineTo(x-5,y); ctx.closePath(); ctx.fill();
+    }
     // resting dot
     ctx.fillStyle='rgba('+base+','+(0.28+0.4*fresh)+')';
     ctx.beginPath(); ctx.arc(x,y,s.t==='wifi'?3.5:3,0,Math.PI*2); ctx.fill();
@@ -6783,9 +8652,17 @@ function radarStart(){
   if(cv && !cv._huntBound){ cv._huntBound=true; cv.style.cursor='crosshair'; cv.addEventListener('click', radarCanvasClick); }
   if(!_radar.raf) radarDraw();
   radarKick();
-  radarSafeLoad();
+  radarSafeLoad(); acwLoad();
+  fetch('/api/radar/sdr',{headers:{'X-API-Key':TR_KEY}}).then(r=>r.json()).then(d=>{ if(d.ok){ (d.layers||[]).forEach(l=>{ const e=document.getElementById('rt-'+l); if(e) e.checked=true; }); radarSdrPaint(d); } }).catch(()=>{});
   if(!_radar.poll) _radar.poll=setInterval(()=>{ if(!_radar.paused) radarKick(); }, 3000);
 }
+function acwLoad(){ fetch('/api/radar/aircraft/watch',{headers:{'X-API-Key':TR_KEY}}).then(r=>r.json()).then(d=>{
+  const el=document.getElementById('acw-list'); if(!el||!d.ok) return;
+  el.innerHTML=(d.watch||[]).map(w=>'<div style="display:flex;gap:6px"><span style="flex:1">'+esc(w.id)+' — '+esc(w.label)+'</span><span style="cursor:pointer;color:#ff5544" onclick="acwDel(\''+w.id+'\')">✕</span></div>').join('')||'empty — add ICAO hexes / N-numbers of aircraft you want flagged';
+}).catch(()=>{}); }
+function acwAdd(){ const id=(document.getElementById('acw-id')||{}).value, label=(document.getElementById('acw-label')||{}).value;
+  fetch('/api/radar/aircraft/watch',{method:'POST',headers:{'X-API-Key':TR_KEY,'Content-Type':'application/json'},body:JSON.stringify({id,label})}).then(r=>r.json()).then(d=>{ if(!d.ok) alert(d.error); acwLoad(); }); }
+function acwDel(id){ fetch('/api/radar/aircraft/watch',{method:'POST',headers:{'X-API-Key':TR_KEY,'Content-Type':'application/json'},body:JSON.stringify({id,remove:true})}).then(acwLoad); }
 function radarStop(){
   const stage=document.getElementById('radar-stage'); if(stage) stage.style.display='none';
   if(_radar.raf){ cancelAnimationFrame(_radar.raf); _radar.raf=null; }
@@ -6841,9 +8718,31 @@ function radarHunt(id){
   if(_radar.huntTimer){ clearTimeout(_radar.huntTimer); _radar.huntTimer=null; }
   radarHuntPoll();   // self-schedules the next poll as fast as each reading returns
 }
+function radarRfHunt(){
+  const mhz=parseFloat((document.getElementById('rf-hunt-mhz')||{}).value||'0'); if(!mhz) return;
+  const id='rfh:'+mhz;
+  _radar.seen[id]={t:'rf',id:id,name:mhz+' MHz (RF hunt)',sig:0,ang:radarAngle(id),seen:Date.now()};
+  if(!_radar.raf) radarStart();
+  radarHunt(id);
+}
 function radarHuntPoll(){
   const hunt=_radar.hunt; if(!hunt) return;
-  const q = hunt.t==='ble'
+  if(hunt.t==='subghz'||hunt.t==='adsb'){
+    // these come from the SDR worker: take the latest reading from the sweep cache
+    const s=_radar.seen[hunt.id]; const sig=s?(s.sig||0):0;
+    _geiger.sig=sig;
+    const bar=document.getElementById('hunt-bar'); if(bar) bar.style.width=sig+'%';
+    const val=document.getElementById('hunt-val'); if(val) val.textContent=s?(hunt.t==='adsb'?((s.dist_km!=null?s.dist_km+' km · ':'')+(s.bearing!=null?s.bearing+'° · ':'')+(s.alt!=null?s.alt+' ft':'')+(s.orbit?' · ORBIT':'')):(sig+'%'+(s.rssi!=null?' · '+s.rssi+' dB':'')+(s.extra?' · '+s.extra:''))):'· lost ·';
+    const tr=document.getElementById('hunt-trend');
+    if(tr){ if(hunt.last==null){tr.textContent='—';} else if(sig>hunt.last+1){tr.textContent='▲ WARMER';tr.style.color='#33ff66';} else if(sig<hunt.last-1){tr.textContent='▼ colder';tr.style.color='#ff5544';} else {tr.textContent='● steady';tr.style.color='#ffcc33';} }
+    if(sig>hunt.peak){ hunt.peak=sig; const pk=document.getElementById('hunt-peak'); if(pk) pk.style.left=sig+'%'; }
+    hunt.last=sig;
+    _radar.huntTimer=setTimeout(radarHuntPoll, 1500);
+    return;
+  }
+  const q = hunt.t==='rf'
+    ? '/api/radar/rfhunt?mhz='+encodeURIComponent(hunt.id.startsWith('rfh:')?hunt.id.slice(4):String((_radar.seen[hunt.id]||{}).mhz||0))
+    : hunt.t==='ble'
     ? '/api/radar/hunt?type=ble&addr='+encodeURIComponent(hunt.bssid)
     : '/api/radar/hunt?bssid='+encodeURIComponent(hunt.bssid)+(hunt.iface?('&iface='+encodeURIComponent(hunt.iface)):'');
   fetch(q,{headers:{'X-API-Key':TR_KEY}}).then(r=>r.json()).then(d=>{
@@ -6851,7 +8750,7 @@ function radarHuntPoll(){
     const sig=d.found?d.signal:0;
     _geiger.sig=sig;
     const bar=document.getElementById('hunt-bar'); if(bar) bar.style.width=sig+'%';
-    const val=document.getElementById('hunt-val'); if(val) val.textContent=d.found?(sig+'%'+(d.rssi!=null?(' · '+d.rssi+'dBm'):(' · ch '+(d.chan||'?')))):'· lost ·';
+    const val=document.getElementById('hunt-val'); if(val) val.textContent=d.found?(sig+'%'+(d.snr!=null?(' · '+d.snr+' dB over floor'):(d.rssi!=null?(' · '+d.rssi+'dBm'):(' · ch '+(d.chan||'?'))))):'· lost ·';
     const tr=document.getElementById('hunt-trend');
     if(tr){
       if(hunt.last==null){ tr.textContent='—'; tr.style.color='var(--dim)'; }
@@ -7357,6 +9256,189 @@ function wfPush(p){
   }
   ctx.putImageData(row,0,0);
 }
+
+// ════════ v20 — Radio manager / trunking / tripwire / share / SD / firmware ════════
+const RM_JOBS=['free','adsb','ism','trunk','tripwire','fm','share'];
+let _rmCache=null;
+function rmRefresh(){
+  ppApi('/api/radios').then(d=>{
+    if(!d.ok) return;
+    _rmCache=d;
+    const el=document.getElementById('rm-list'); if(!el) return;
+    if(!d.radios.length){ el.innerHTML='<span style="color:var(--dim)">○ no radios attached — plug the NooElec / PortaPack into the hub</span>'; }
+    else {
+      el.innerHTML=d.radios.map(r=>{
+        const nm=r.name||(r.kind==='hackrf'?'PortaPack / HackRF':r.product);
+        const st=r.kind==='hackrf'?(r.ready?'SDR mode':'Mayhem mode'):('#'+r.index+(r.serial?' · '+r.serial:''));
+        const run=r.running?'<span style="color:#cc2222"> ● '+escapeHtml(r.running)+'</span>':'';
+        const opts=RM_JOBS.map(j=>'<option value="'+j+'"'+(j===r.job?' selected':'')+'>'+j+'</option>').join('');
+        return '<div style="display:flex;align-items:center;gap:6px;padding:3px 0;border-bottom:1px solid var(--border)">'+
+          '<span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis"><b>'+escapeHtml(nm)+'</b> <span style="color:var(--dim)">'+escapeHtml(st)+'</span>'+run+'</span>'+
+          '<select onchange="rmAssign(\''+r.id+'\',this.value)" style="background:var(--card);border:1px solid var(--border);color:var(--sec);padding:2px;font-family:inherit;font-size:.95em">'+opts+'</select></div>';
+      }).join('');
+    }
+    const jobs=Object.entries(d.jobs||{}).filter(([j,v])=>v.alive).map(([j,v])=>j+' ('+v.since+'s)');
+    if(jobs.length) el.innerHTML+='<div style="color:var(--dim);margin-top:4px">running: '+escapeHtml(jobs.join(', '))+'</div>';
+    rmTrunkPaint(d.trunk); rmTwPaint(d.tripwire); rmSharePaint(d.share);
+  }).catch(()=>{});
+}
+function rmAssign(id,job){
+  ppApi('/api/radios/assign',{id,job}).then(d=>{ if(!d.ok) ppInfo('RADIO MANAGER','Error: '+d.error,true); rmRefresh(); });
+}
+function rmSetSerial(){
+  const rtl=(_rmCache&&_rmCache.radios||[]).filter(r=>r.kind==='rtl');
+  if(!rtl.length){ ppInfo('RADIO MANAGER','No RTL dongle attached.',true); return; }
+  const which=rtl.length===1?rtl[0]:rtl[parseInt(prompt('Which dongle? '+rtl.map((r,i)=>i+': '+r.product+' '+r.serial).join('\n'),'0'),10)];
+  if(!which) return;
+  const s=prompt('New serial for '+which.product+' (e.g. NANO3 or SMARTV5):',which.serial||'');
+  if(!s) return;
+  ppApi('/api/radios/serial',{id:which.id,serial:s}).then(d=>{ ppInfo('RTL EEPROM', d.ok?(d.msg+'\n\n'+d.output):('Error: '+d.error), !d.ok); rmRefresh(); });
+}
+function rmJob(job,action){
+  const body={job,action};
+  if(job==='ism') body.freq=_v('rm-ism-freq')||'433.92M';
+  ppInfo(job.toUpperCase(), action==='start'?'Starting…':'Stopping…');
+  ppApi('/api/radios/job',body).then(d=>{ ppInfo(job.toUpperCase(), d.ok?(d.msg||'ok'):('Error: '+d.error), !d.ok); rmRefresh(); });
+}
+function rmFm(){
+  ppApi('/api/radios/job',{job:'fm',action:'start',freq:_v('rm-fm-freq'),mode:_v('rm-fm-mode')}).then(d=>{ ppInfo('FM', d.ok?d.msg:('Error: '+d.error), !d.ok); rmRefresh(); });
+}
+function rmEms(action){
+  ppInfo('BCo DISPATCH 46.460', action==='start'?'Tuning…':'Stopping…');
+  ppApi('/api/radios/ems',{action}).then(d=>{ ppInfo('BCo DISPATCH 46.460', d.ok?d.msg:('Error: '+d.error), !d.ok); rmRefresh(); });
+}
+function rmAircraft(){
+  ppApi('/api/radios/adsb/aircraft').then(d=>{
+    if(!d.count){ ppInfo('ADS-B','No aircraft yet'+(d.src?'':' (decoder not writing JSON — is ADS-B running on a NooElec?)')); return; }
+    const rows=d.aircraft.map(a=>(a.flight||'').trim().padEnd(8)+' '+String(a.hex||'').padEnd(7)+' '+(a.alt_baro||a.altitude||'').toString().padStart(6)+' ft '+(a.gs||'').toString().padStart(4)+' kt '+(a.lat?a.lat.toFixed(3)+','+a.lon.toFixed(3):'')+'  '+a.seen+'s');
+    ppInfo('ADS-B — '+d.count+' aircraft', rows.join('\n'));
+  });
+}
+function rmIsmRecent(){
+  ppApi('/api/radios/ism/recent').then(d=>{
+    if(!d.rows.length){ ppInfo('rtl_433','Nothing decoded yet.'); return; }
+    ppInfo('rtl_433 — recent', d.rows.map(r=>r.time.replace('T',' ').slice(5,19)+'  '+r.model+(r.id!==''?' #'+r.id:'')+(r.channel!==''?' ch'+r.channel:'')+'  '+Object.entries(r.extra).map(([k,v])=>k+'='+v).join(' ')).join('\n'));
+  });
+}
+// --- trunking ---
+function rmTrunkPaint(t){
+  const el=document.getElementById('trunk-state'); if(!el||!t) return;
+  let h=(t.running?'<span style="color:#cc2222">● '+escapeHtml(t.engine||'running')+'</span>':'○ idle')+
+    '<br>engines: '+(t.sdrtrunk?'SDRTrunk ✓':'SDRTrunk ✗')+' · '+(t.op25?'OP25 ✓':'OP25 ✗');
+  if(t.op25_ui) h+='<br><a href="'+t.op25_ui+'" target="_blank" style="color:var(--red)">open OP25 web UI ↗</a>';
+  el.innerHTML=h;
+}
+function trunkLoadCfg(){
+  ppApi('/api/trunk/config').then(d=>{ if(d.ok){ const i=document.getElementById('trunk-cc'); if(i&&!i.value) i.value=(d.cfg.cc||[]).join(', '); } });
+}
+function trunkSaveCC(){
+  ppApi('/api/trunk/config',{cc:_v('trunk-cc')}).then(d=>ppInfo('P25', d.ok?('Saved control channels: '+(d.cfg.cc.join(', ')||'(none)')+'\nOP25 trunk.tsv written to /opt/tunnel-rat/trunk/'):('Error: '+d.error), !d.ok));
+}
+function trunkHunt(){
+  ppInfo('CC HUNT','Sweeping 851–869 MHz for ~15 s…');
+  ppApi('/api/trunk/cchunt',{lo:851,hi:869,secs:15}).then(d=>{
+    if(!d.ok){ ppInfo('CC HUNT','Error: '+d.error,true); return; }
+    const lines=d.candidates.map((c,i)=>(i+1)+'. '+c.mhz.toFixed(4)+' MHz   '+c.db+' dB  (+'+c.above_floor+' over floor)');
+    ppInfo('CC HUNT on '+d.radio, (lines.join('\n')||'no steady carriers found — try again, or move the antenna')+'\n\n'+d.hint);
+    if(d.candidates.length){ const i=document.getElementById('trunk-cc'); if(i&&!i.value) i.value=d.candidates.slice(0,2).map(c=>c.mhz.toFixed(4)).join(', '); }
+  });
+}
+function trunkStart(engine){
+  ppInfo('P25 TRUNKING','Starting '+engine+'…');
+  ppApi('/api/trunk/start',{engine}).then(d=>{ ppInfo('P25 TRUNKING', d.ok?d.msg:('Error: '+d.error), !d.ok); rmRefresh(); });
+}
+function trunkStop(){ ppApi('/api/trunk/stop',{}).then(()=>{ ppInfo('P25 TRUNKING','stopped'); rmRefresh(); }); }
+// --- tripwire ---
+let _twCfg=null;
+function rmTwPaint(t){
+  const el=document.getElementById('tw-state'); if(!el||!t) return;
+  let h=t.running?'<span style="color:#cc2222">● ARMED on '+escapeHtml(t.radio||'')+' · '+t.since+'s · '+t.alerts.length+' alert(s)</span>':'○ disarmed';
+  if(t.err) h+='<br><span style="color:var(--xred)">'+escapeHtml(t.err)+'</span>';
+  const last=Object.entries(t.last||{});
+  if(last.length) h+='<br>'+last.map(([k,v])=>k+': '+v.db+' dB ('+(v.delta>=0?'+':'')+v.delta+')').join(' · ');
+  if(t.alerts&&t.alerts.length){ const a=t.alerts[0]; h+='<br><span style="color:#cc2222">last: '+escapeHtml(a.label||a.mhz)+' +'+a.delta+' dB @ '+escapeHtml(a.time.slice(11))+'</span>'; }
+  el.innerHTML=h;
+}
+function twLoad(){
+  ppApi('/api/tripwire/config').then(d=>{
+    if(!d.ok) return; _twCfg=d.cfg;
+    const sel=document.getElementById('tw-preset'); if(sel) sel.innerHTML=d.presets.map((p,i)=>'<option value="'+i+'">'+escapeHtml(p.label)+' — '+p.mhz+'</option>').join('');
+    const thr=document.getElementById('tw-thr'); if(thr) thr.value=d.cfg.threshold;
+    twPaintWatch(d.presets);
+  });
+}
+let _twPresets=[];
+function twPaintWatch(presets){
+  if(presets) _twPresets=presets;
+  const el=document.getElementById('tw-watch'); if(!el||!_twCfg) return;
+  el.innerHTML=_twCfg.watch.map((w,i)=>'<div style="display:flex;gap:6px;align-items:center;font-size:.7em;border-bottom:1px solid var(--border);padding:2px 0"><span style="flex:1">'+escapeHtml(w.label||'')+' <span style="color:var(--dim)">'+w.mhz+' MHz ±'+(w.bw/2)+'k</span></span><span style="cursor:pointer;color:var(--xred)" onclick="twDel('+i+')">✕</span></div>').join('')||'<span style="font-size:.7em;color:var(--dim)">watch list empty</span>';
+}
+function twSave(){ return ppApi('/api/tripwire/config',{watch:_twCfg.watch,threshold:parseFloat(_v('tw-thr')||'12')}).then(d=>{ if(d.ok){ _twCfg=d.cfg; twPaintWatch(); } }); }
+function twAddPreset(){ const p=_twPresets[parseInt(_v('tw-preset')||'0',10)]; if(!p||!_twCfg) return; _twCfg.watch.push({label:p.label,mhz:p.mhz,bw:p.bw}); twSave(); }
+function twAddCustom(){ const m=parseFloat(_v('tw-mhz')); if(!m||!_twCfg) return; _twCfg.watch.push({label:_v('tw-label')||(m+' MHz'),mhz:m,bw:parseFloat(_v('tw-bw')||'12.5')}); twSave(); }
+function twDel(i){ if(!_twCfg) return; _twCfg.watch.splice(i,1); twSave(); }
+function twStart(){ twSave().then(()=>ppApi('/api/tripwire/start',{})).then(d=>{ ppInfo('TRIPWIRE', d.ok?d.msg:('Error: '+d.error), !d.ok); rmRefresh(); }); }
+function twStop(){ ppApi('/api/tripwire/stop',{}).then(()=>{ ppInfo('TRIPWIRE','disarmed'); rmRefresh(); }); }
+function twAlerts(){
+  ppApi('/api/tripwire/state').then(d=>{
+    if(!d.alerts.length){ ppInfo('TRIPWIRE','No alerts yet.'); return; }
+    ppInfo('TRIPWIRE — alerts', d.alerts.map(a=>a.time.replace('T',' ')+'  '+(a.label||'')+' '+a.mhz+' MHz  '+a.db+' dB (+'+a.delta+')'+(a.gps?'  @ '+a.gps.lat+','+a.gps.lon:'')).join('\n')+'\n\nlog: /opt/tunnel-rat/captures/sdr/tripwire.jsonl');
+  });
+}
+// --- share ---
+function rmSharePaint(s){
+  const el=document.getElementById('share-state'); if(!el||!s) return;
+  el.innerHTML=(s.running?'<span style="color:#cc2222">● SHARING · '+s.since+'s</span>':'○ off')+(s.server?'':' <span style="color:var(--xred)">(SoapySDRServer missing)</span>')+
+    '<br>'+(s.ips||[]).map(([i,ip])=>i+' '+ip+':'+s.port).join(' · ');
+}
+function shareToggle(on){
+  ppApi(on?'/api/share/start':'/api/share/stop',{}).then(d=>{ ppInfo('SOAPY REMOTE', d.ok?(d.msg||'stopped'):('Error: '+d.error), !d.ok); rmRefresh(); });
+}
+// --- SD card ---
+function ppSdLs(path){
+  if(path!==undefined){ const i=document.getElementById('ppsd-path'); if(i) i.value=path; }
+  const p=_v('ppsd-path')||'/';
+  const el=document.getElementById('ppsd-list'); if(el) el.innerHTML='<span style="color:var(--dim)">reading…</span>';
+  ppApi('/api/pp/sd/ls?path='+encodeURIComponent(p)).then(d=>{
+    if(!d.ok){ if(el) el.innerHTML='<span style="color:var(--xred)">'+escapeHtml(d.error)+'</span>'; return; }
+    if(!d.items.length){ if(el) el.innerHTML='<span style="color:var(--dim)">(empty)</span>'; return; }
+    el.innerHTML=d.items.map(it=>{
+      const full=(p.replace(/\/$/,'')+'/'+it.name).replace('//','/');
+      return it.dir
+        ? '<div style="cursor:pointer;padding:2px 0" onclick="ppSdLs(\''+full.replace(/'/g,'')+'\')">📁 '+escapeHtml(it.name)+'</div>'
+        : '<div style="display:flex;gap:6px;padding:2px 0"><span style="flex:1">📄 '+escapeHtml(it.name)+(it.size!=null?' <span style="color:var(--dim)">'+it.size+' B</span>':'')+'</span><span style="cursor:pointer;color:var(--red)" onclick="ppSdPull(\''+full.replace(/'/g,'')+'\')">⬇ pull</span></div>';
+    }).join('');
+  }).catch(e=>{ if(el) el.innerHTML='<span style="color:var(--xred)">'+escapeHtml(String(e))+'</span>'; });
+}
+function ppSdUp(){ const p=_v('ppsd-path')||'/'; const up=p.replace(/\/[^/]*\/?$/,'')||'/'; ppSdLs(up); }
+function ppSdPull(path){
+  ppInfo('SD PULL','Pulling '+path+' over serial… (slow link, be patient)');
+  ppApi('/api/pp/sd/pull',{path}).then(d=>ppInfo('SD PULL', d.ok?('Saved '+d.bytes+' bytes → '+d.saved):('Error: '+d.error), !d.ok));
+}
+// --- firmware ---
+function fwList(){
+  ppApi('/api/pp/fw/list').then(d=>{
+    const el=document.getElementById('fw-list'); if(!el) return;
+    if(!d.files.length){ el.innerHTML='<span style="color:var(--dim)">no .bin files in '+escapeHtml(d.dir)+' yet</span>'; return; }
+    el.innerHTML=d.files.map(f=>'<div style="display:flex;gap:6px;align-items:center;border-bottom:1px solid var(--border);padding:2px 0"><span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis">'+escapeHtml(f.name)+' <span style="color:var(--dim)">'+(f.size/1024).toFixed(0)+' KB · '+f.time+'</span></span>'+
+      '<span style="cursor:pointer;color:var(--red)" onclick="fwFlash(\''+f.name.replace(/'/g,'')+'\')">⚡ flash</span><span style="cursor:pointer;color:var(--xred)" onclick="fwDel(\''+f.name.replace(/'/g,'')+'\')">✕</span></div>').join('');
+  });
+}
+function fwBackup(){ ppInfo('FIRMWARE','Reading the PortaPack flash (≈1 MB over USB, ~30 s)…'); ppApi('/api/pp/fw/backup',{}).then(d=>{ ppInfo('FIRMWARE', d.ok?('Backup saved: '+d.saved):('Error: '+(d.error||d.output)), !d.ok); fwList(); }); }
+function fwFetch(repo){ ppInfo('FIRMWARE','Fetching latest '+repo+' release from GitHub…'); ppApi('/api/pp/fw/fetch',{repo}).then(d=>{ ppInfo('FIRMWARE', d.ok?(d.repo+' '+d.tag+'\n'+d.saved.join('\n')):('Error: '+d.error), !d.ok); fwList(); }); }
+function fwFlash(name){
+  if(!confirm('Flash '+name+' to the PortaPack?\n\nMake sure it is the right image for YOUR hardware (H4M Pro = OSSL fork). Do not unplug during the write.')) return;
+  ppInfo('FIRMWARE','Flashing '+name+' — do not unplug…');
+  ppApi('/api/pp/fw/flash',{file:name,confirm:name}).then(d=>{ ppInfo('FIRMWARE', (d.msg||'')+'\n\n'+(d.output||d.error||''), !d.ok); setTimeout(ppStatus,4000); });
+}
+function fwDel(name){ ppApi('/api/pp/fw/delete',{file:name}).then(fwList); }
+// refresh hooks
+setInterval(()=>{
+  const r=document.getElementById('left-radio'); if(r && r.classList.contains('active')) rmRefresh();
+}, 6000);
+document.addEventListener('DOMContentLoaded',()=>{ rmRefresh(); trunkLoadCfg(); twLoad(); fwList(); });
+const _origSwitchTab=switchTab;
+switchTab=function(id,btn){ _origSwitchTab(id,btn); if(id==='radio'){ rmRefresh(); } if(id==='portapack'){ rmRefresh(); fwList(); } };
 </script>
 </body>
 </html>'''
@@ -7704,5 +9786,5 @@ def sdr_aio():
 
 if __name__ == '__main__':
     init_dirs()
-    log('Dashboard v19 (uConsole port) started')
+    log('Dashboard v21 (uConsole · radio manager + radar SDR layers) started')
     app.run(host='0.0.0.0', port=8080, debug=False, use_reloader=False)

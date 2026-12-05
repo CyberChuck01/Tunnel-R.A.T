@@ -6,8 +6,12 @@
 #  Role   : Portable field command unit for the Tunnel R.A.T. ecosystem
 #
 #  Dashboard : the NanoPi Zero2 v19 dashboard, ported 1:1 (same UI, rat
-#              art, tabs and buttons). Environment differences (user=dragon,
-#              /opt/tunnel-rat tree, wlan0, /dev/portapack) handled here.
+#              art, tabs and buttons), now v20 with the RADIO MANAGER:
+#              PortaPack/HackRF + NooElec RTL dongles as the SDR companion
+#              (P25 trunking via SDRTrunk/OP25, tripwire, Soapy remote
+#              share, PortaPack SD pull, firmware backup/flash).
+#              Environment differences (user=dragon, /opt/tunnel-rat tree,
+#              wlan0, /dev/portapack) handled here.
 #
 #  Package layout (keep these together beside the installer):
 #     tunnel-rat-uconsole-install.sh        <- this file
@@ -263,6 +267,77 @@ else
   apt_try dump1090-fa || apt_try dump1090-mutability || warn "dump1090 not in repo — ADS-B decoder optional; add later."
 fi
 
+# --- v20 SDR companion stack (PortaPack/HackRF + NooElec dongles) ---------
+say "SDR companion: SoapySDR + remote share, rtl tools, audio, python-serial…"
+# SoapySDR core + modules (rtl_433 -d driver=hackrf, SoapySDRUtil --find, remote share)
+ensure SoapySDRUtil soapysdr-tools
+apt_try soapysdr-module-hackrf soapysdr-module-rtlsdr soapysdr-module-all >>"$LOG" 2>&1 \
+  || warn "  some SoapySDR modules failed (HackRF/RTL via Soapy may be limited)"
+ensure SoapySDRServer soapyremote-server
+# Debian auto-enables soapyremote-server (exposes every SDR to the LAN). Keep it
+# installed but OFF — the PORTAPACK tab's "Share radios" button toggles it.
+systemctl disable --now soapyremote-server >/dev/null 2>&1 || true
+# rtl_eeprom / rtl_power / rtl_fm come with rtl-sdr (DragonOS has it; gap-fill)
+ensure rtl_eeprom rtl-sdr
+ensure rtl_power rtl-sdr
+# speaker output for rtl_fm / OP25 (46.460 dispatch listener)
+ensure aplay alsa-utils
+# PortaPack Mayhem serial shell (SD pull, screen mirror)
+python3 -c 'import serial' 2>/dev/null && say "skip: python3-serial present" || apt_try python3-serial || warn "python3-serial failed"
+# readsb/dump1090 --write-json consumers + misc
+apt_try python3-psutil >>"$LOG" 2>&1 || true
+
+# OP25 (headless P25 trunking) — DragonOS usually ships it; detect, don't build.
+OP25_RX="$(ls /usr/src/op25/op25/gr-op25_repeater/apps/rx.py /usr/src/*op25*/op25/gr-op25_repeater/apps/rx.py \
+             ${RUN_HOME}/op25/op25/gr-op25_repeater/apps/rx.py /opt/op25/op25/gr-op25_repeater/apps/rx.py 2>/dev/null | head -n1)"
+if [[ -n "$OP25_RX" ]]; then
+  say "  OP25 found: $OP25_RX"
+else
+  warn "  OP25 (rx.py) not found — the P25 tab will use SDRTrunk only. To add OP25 later: git clone https://github.com/boatbod/op25 ~/op25 && cd ~/op25 && ./install.sh"
+fi
+
+# SDRTrunk (GUI P25 trunking, bundled JRE) — download the linux-aarch64 release if absent
+SDRT_BIN="$(ls /opt/sdrtrunk*/bin/sdr-trunk /opt/sdr-trunk*/bin/sdr-trunk /usr/src/sdr-trunk*/bin/sdr-trunk \
+              ${RUN_HOME}/sdr-trunk*/bin/sdr-trunk ${RUN_HOME}/sdrtrunk*/bin/sdr-trunk 2>/dev/null | head -n1)"
+if [[ -n "$SDRT_BIN" ]] || have sdrtrunk; then
+  say "  SDRTrunk present: ${SDRT_BIN:-$(command -v sdrtrunk)}"
+else
+  say "  Fetching SDRTrunk (linux-aarch64) from GitHub…"
+  SDRT_URL="$(curl -fsSL -H 'User-Agent: tunnel-rat' https://api.github.com/repos/DSheirer/sdrtrunk/releases/latest 2>/dev/null \
+             | jq -r '.assets[]? | select(.name|test("linux-aarch64.*\\.zip$")) | .browser_download_url' | head -n1)"
+  if [[ -n "$SDRT_URL" && "$SDRT_URL" != "null" ]]; then
+    mkdir -p /opt && cd /opt \
+      && curl -fsSL -o /tmp/sdrtrunk.zip "$SDRT_URL" \
+      && unzip -qo /tmp/sdrtrunk.zip -d /opt \
+      && SDRT_BIN="$(ls /opt/sdr-trunk*/bin/sdr-trunk 2>/dev/null | head -n1)" \
+      && chmod +x "$SDRT_BIN" && ln -sfn "$SDRT_BIN" /usr/local/bin/sdrtrunk \
+      && say "  SDRTrunk installed: $SDRT_BIN (launcher: sdrtrunk)" \
+      || warn "  SDRTrunk download/unpack failed — install it by hand under /opt/sdr-trunk-*/"
+    rm -f /tmp/sdrtrunk.zip; cd "$OLDPWD" 2>/dev/null || true
+  else
+    warn "  Could not resolve the SDRTrunk release URL (offline?) — P25 trunking will need SDRTrunk or OP25 installed manually"
+  fi
+fi
+# SDRTrunk / dongles want the RTL kernel DVB driver out of the way (DragonOS already does this; harmless)
+# A plain "blacklist" still lets udev modalias-load the DVB driver (seen on the
+# CM4: rtl_fm had to "Detach kernel driver" every run and the dongle wedged).
+# Use install-to-/bin/false as well, and unload it right now.
+printf 'blacklist dvb_usb_rtl28xxu\nblacklist rtl2832\nblacklist rtl2830\nblacklist rtl2832_sdr\ninstall dvb_usb_rtl28xxu /bin/false\ninstall rtl2832 /bin/false\ninstall rtl2832_sdr /bin/false\n' \
+  > /etc/modprobe.d/blacklist-rtl-sdr.conf
+rmmod dvb_usb_rtl28xxu rtl2832_sdr rtl2832 rtl2830 >/dev/null 2>&1 || true
+# HackRF + RTL udev access for the run user (dashboard runs as root, but
+# SDRTrunk/gqrx run as the desktop user)
+cat > /etc/udev/rules.d/61-tunnel-rat-sdr.rules <<'UDEV'
+# HackRF One / PortaPack in SDR mode
+SUBSYSTEM=="usb", ATTR{idVendor}=="1d50", ATTR{idProduct}=="6089", MODE="0666", GROUP="plugdev"
+SUBSYSTEM=="usb", ATTR{idVendor}=="1d50", ATTR{idProduct}=="cc15", MODE="0666", GROUP="plugdev"
+# RTL2832U dongles (NooElec Nano 3 / SMArt v5)
+SUBSYSTEM=="usb", ATTR{idVendor}=="0bda", ATTR{idProduct}=="2832", MODE="0666", GROUP="plugdev"
+SUBSYSTEM=="usb", ATTR{idVendor}=="0bda", ATTR{idProduct}=="2838", MODE="0666", GROUP="plugdev"
+UDEV
+usermod -aG plugdev,audio "$RUN_USER" 2>/dev/null || true
+udevadm control --reload-rules >/dev/null 2>&1 || true
+
 # Kismet ships with DragonOS
 have kismet && say "skip: kismet already present" || ensure kismet kismet
 
@@ -279,7 +354,8 @@ fi
 say "Creating project directories…"
 mkdir -p "$BUILD_DIR" "$OPT_DIR" "$STATE_DIR" \
          "$VENDOR_DIR" "$CONFIG_DIR" "$PAYLOAD_DIR" "$SCRIPTS_DIR" "$BG_DIR" \
-         "$CAP_DIR"/{wifi,bluetooth,sdr,adsb,inline,misc}
+         "$CAP_DIR"/{wifi,bluetooth,sdr,adsb,inline,misc,portapack/sd,logs} \
+         "${OPT_DIR}/trunk" "${OPT_DIR}/firmware"
 chown -R "$RUN_USER":"$RUN_USER" "$BUILD_DIR" "$STATE_DIR" "$OPT_DIR"
 
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -335,6 +411,16 @@ done
 if [[ -f "${SRC_DIR}/companions/surveillance_ouis.txt" && ! -f "${CONFIG_DIR}/surveillance_ouis.txt" ]]; then
   install -m 0644 -o "$RUN_USER" -g "$RUN_USER" \
     "${SRC_DIR}/companions/surveillance_ouis.txt" "${CONFIG_DIR}/surveillance_ouis.txt"
+fi
+if [[ ! -f "${CONFIG_DIR}/radios.json" ]]; then
+  # Radio Manager defaults: nothing assigned yet; the dashboard fills this
+  # as you give the NooElec dongles jobs. (Keyed by dongle serial.)
+  printf '{\n  "assign": {},\n  "names": {}\n}\n' > "${CONFIG_DIR}/radios.json"
+fi
+if [[ ! -f "${CONFIG_DIR}/surveillance_aircraft.txt" ]]; then
+  # RADAR tab aircraft watchlist: ICAO hex or callsign/N-number, then a label.
+  printf '# ICAO hex or callsign/N-number, then a label. One per line.\n# Seed it from community law-enforcement / surveillance aircraft lists.\n' \
+    > "${CONFIG_DIR}/surveillance_aircraft.txt"
 fi
 if [[ ! -f "${CONFIG_DIR}/known-devices.txt" ]]; then
   : > "${CONFIG_DIR}/known-devices.txt"
@@ -480,6 +566,8 @@ RestartSec=3
 Environment=HOME=${RUN_HOME}
 Environment=TR_DEVICE=${DEVICE_NAME}
 Environment=TR_AP_IFACE=${AP_IFACE}
+Environment=TR_RUN_USER=${RUN_USER}
+Environment=TR_DISPLAY=:0
 Environment=TUNNEL_RAT_API_KEY=${API_KEY}
 [Install]
 WantedBy=multi-user.target
@@ -559,7 +647,10 @@ say " Dashboard : http://127.0.0.1:${DASH_PORT}   (also http://${IP:-<device-ip>
 say "             or the 'Tunnel R.A.T.' desktop icon on the uConsole"
 say " Service   : sudo systemctl {status|restart} tunnel-rat"
 say " Desktop   : KEPT (LXDE). No kiosk takeover."
-say " PortaPack : plug in via USB-C in Mayhem mode -> PORTAPACK tab"
+say " PortaPack : plug in via USB-C in Mayhem mode -> PORTAPACK tab (SD pull, firmware, Soapy share)"
+say " Radios    : RADIO tab -> Radio Manager: give the NooElec dongles jobs (radar/adsb/ism/trunk/tripwire/fm)"
+say " Radar     : RADAR tab -> SDR layers: sub-GHz devices (TPMS), aircraft overhead (orbit flag), RF tripwire, RF hunt"
+say " P25/EMS   : RADIO tab -> CC HUNT, then SDRTrunk / OP25; or one-tap 46.460 MHz BCo dispatch"
 say " Kismet    : WARDRIVE tab (kismet) + terminal; $RUN_USER is in the kismet group"
 say " PGP / term: work offline (openpgp + xterm bundled in /opt/tunnel-rat/vendor)"
 say "--------------------------------------------------------------"
