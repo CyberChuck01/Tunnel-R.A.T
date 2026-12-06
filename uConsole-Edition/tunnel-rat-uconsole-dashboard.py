@@ -491,15 +491,24 @@ def api_stats():
 
 @app.route('/api/interfaces')
 def api_interfaces():
+    """Currently-present physical interfaces (ethernet + wifi) for the capture
+    picker. Skips loopback and virtual devices (docker, veth, p2p-dev, bridges)
+    and anything no longer plugged in, so old test adapters drop off the list."""
+    out = []
     try:
-        r = subprocess.run(
-            "ip link show | grep -E '^[0-9]+:' | awk '{print $2}' | tr -d ':'",
-            shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=3)
-        ifaces = [i.strip() for i in r.stdout.decode().split('\n')
-                  if i.strip() and i.strip() != 'lo']
-        return jsonify({'interfaces': ifaces or ['eth0']})
-    except:
-        return jsonify({'interfaces': ['eth0']})
+        for dev in sorted(os.listdir('/sys/class/net')):
+            if dev == 'lo':
+                continue
+            if not os.path.exists(f'/sys/class/net/{dev}/device'):
+                continue  # virtual (docker0, p2p-dev-*, veth*, br-*) -> skip
+            if os.path.exists(f'/sys/class/net/{dev}/phy80211'):
+                role = 'AP' if dev == 'wlp1s0' else 'WiFi'
+            else:
+                role = 'Ethernet'
+            out.append({'iface': dev, 'role': role})
+    except Exception:
+        pass
+    return jsonify({'interfaces': out})
 
 # ── CLI ──────────────────────────────────────────────────────────────
 
@@ -6768,9 +6777,7 @@ IP mappings on the LAN"><span class="icon">📋</span>ARP Table</button>
               <option value="bettercap-sniff">Bettercap sniff</option>
             </select>
             <select id="cap-iface" style="background:#0a0000;border:1px solid var(--border);color:#cc2222;font-family:monospace;font-size:.75em;padding:3px">
-              <option value="end0">end0 (Ethernet)</option>
-              <option value="wlp1s0">wlp1s0 (AP)</option>
-              <option value="wlx7cf17e188725">wlx (TP-Link)</option>
+              <option value="">— select adapter —</option>
             </select>
             <input id="cap-filter" placeholder="filter e.g. port 80" style="flex:1;background:#0a0000;border:1px solid var(--border);color:#cc2222;font-family:monospace;font-size:.75em;padding:3px 6px;min-width:80px">
             <button onclick="startCapture()" style="background:var(--card);border:1px solid var(--dred);color:var(--red);padding:3px 10px;font-family:monospace;font-size:.75em;cursor:pointer">▶ START</button>
@@ -7804,6 +7811,7 @@ function setLiveTab(tab) {
     if(btn) { btn.style.background = t===tab?'var(--ddim)':'transparent'; btn.style.color = t===tab?'var(--red)':'var(--dim)'; }
   });
   if(tab==='pcaps') loadPcapList();
+  if(tab==='capture') loadCapIfaces();
 }
 
 // Live capture
@@ -8135,6 +8143,17 @@ function loadAdapters(){
       sel.appendChild(o);
     });
     sel.value=cur;
+  }).catch(()=>{});
+}
+function loadCapIfaces(){
+  const sel=document.getElementById('cap-iface'); if(!sel) return;
+  const cur=sel.value;
+  fetch('/api/interfaces',{headers:{'X-API-Key':TR_KEY}}).then(r=>r.json()).then(d=>{
+    const list=d.interfaces||[];
+    sel.innerHTML = list.length ? '' : '<option value="">— no adapter —</option>';
+    list.forEach(a=>{ const o=document.createElement('option');
+      o.value=a.iface; o.textContent=a.iface+(a.role?(' ('+a.role+')'):''); sel.appendChild(o); });
+    if(cur && [...sel.options].some(o=>o.value===cur)) sel.value=cur;
   }).catch(()=>{});
 }
 function setAdapter(){
