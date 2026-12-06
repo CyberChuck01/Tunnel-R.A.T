@@ -1807,6 +1807,20 @@ def wifi_radio():
     return jsonify({'ok': True, 'mode': mode, 'adapter': adapter,
                     'ap_iface': AP_IFACE, 'auto': _svc_active('tunnel-rat-radio')})
 
+@app.route('/api/wifi/radio/toggle', methods=['POST'])
+def wifi_radio_toggle():
+    """Enable/disable the auto radio-role switch. Off = wlan0 stays a Wi-Fi
+    client and the tunnel-rat AP only comes up via the manual BROADCAST toggle."""
+    b = request.get_json(silent=True) or {}
+    on = bool(b.get('on'))
+    unit = 'tunnel-rat-radio'
+    try:
+        act = ['enable', '--now', unit] if on else ['disable', '--now', unit]
+        subprocess.run(['systemctl'] + act, capture_output=True, text=True, timeout=20)
+    except Exception as e:
+        return jsonify({'ok': False, 'error': str(e)})
+    return jsonify({'ok': True, 'auto': _svc_active(unit)})
+
 # ── Radar safe-list + detection tally (counter-surveillance) ─────────
 RADAR_SAFE_FILE = '/opt/tunnel-rat/config/safe-devices.txt'
 RADAR_SEEN = {}                 # id -> {name,t,count,first,last} (this run)
@@ -6354,6 +6368,9 @@ GPS-tagged .txt sidecar."><span class="icon">⏺</span>Record IQ → FILES</butt
       <div id="wifi-saved" class="wlist"></div>
       <div class="section-label">AUTO RADIO</div>
       <div id="wifi-radio-mode" class="wbox" style="font-size:.7em">checking…</div>
+      <div style="display:flex;gap:4px;margin-bottom:6px">
+        <button id="radio-toggle" class="tool-btn" style="margin:0;width:auto;min-width:120px" onclick="radioToggle()">—</button>
+      </div>
       <div class="section-label">TUNNEL-RAT AP</div>
       <div id="wifi-ap" class="wbox">—</div>
       <div style="display:flex;gap:4px;margin-bottom:5px">
@@ -8444,6 +8461,8 @@ function radioMode(){
   const el=document.getElementById('wifi-radio-mode'); if(!el) return;
   fetch('/api/wifi/radio',{headers:{'X-API-Key':TR_KEY}}).then(r=>r.json()).then(d=>{
     if(!d.ok){ el.textContent='—'; return; }
+    const tb=document.getElementById('radio-toggle');
+    if(tb){ tb.dataset.on=d.auto?'1':'0'; tb.textContent=d.auto?'■ AUTO: ON':'AUTO: OFF'; tb.style.color=d.auto?'#33ff66':''; tb.disabled=false; }
     if(!d.auto){ el.innerHTML='<span style="color:var(--border)">auto-switch service off — AP is manual</span>'; return; }
     const m=(d.mode||'').split(':')[0];
     if(m==='ap'){
@@ -8454,6 +8473,14 @@ function radioMode(){
       el.textContent='starting…';
     }
   }).catch(()=>{ el.textContent='—'; });
+}
+
+function radioToggle(){
+  const btn=document.getElementById('radio-toggle'); if(!btn) return;
+  const turningOn = btn.dataset.on!=='1';
+  if(turningOn && !confirm('Enable auto-radio? Whenever a USB Wi-Fi adapter is plugged in, wlan0 will automatically switch to the tunnel-rat AP (dropping your Wi-Fi uplink) and use the adapter to scan. Turn off to keep wlan0 as your Wi-Fi client unless you broadcast the AP manually.')) return;
+  btn.disabled=true; btn.textContent='…';
+  postJSON('/api/wifi/radio/toggle',{on:turningOn}).then(d=>{ radioMode(); }).catch(()=>{ radioMode(); });
 }
 
 // ---- RADAR — one sweep over every adapter's signals ----
