@@ -5724,17 +5724,17 @@ html,body{max-width:100%;overflow-x:hidden}
     --sec:#ff7a7a; --tabc:#ff6a6a; --border:#6e2222; --dim:#8a3a3a; --ddim:#280a0a;
   }
   body{ font-family:"DejaVu Sans Mono","JetBrains Mono","Roboto Mono",ui-monospace,monospace;
-        font-size:15px; line-height:1.5; }
-  .section-label{ font-size:11px; color:#e8938c; letter-spacing:.12em; margin:14px 0 7px; }
+        font-size:17px; line-height:1.55; }
+  .section-label{ font-size:12px; color:#e8938c; letter-spacing:.12em; margin:14px 0 7px; }
   .dim{ color:#c87d78; }
-  .panel-title{ font-size:13.5px; color:var(--xred); padding-bottom:6px; margin-bottom:12px; }
-  .tab-btn{ font-size:13px; padding:10px 16px; letter-spacing:.04em; }
+  .panel-title{ font-size:15px; color:var(--xred); padding-bottom:6px; margin-bottom:12px; }
+  .tab-btn{ font-size:14px; padding:12px 18px; letter-spacing:.04em; }
   .tab-btn.active{ box-shadow:0 0 12px rgba(255,80,80,.55); }
-  .tool-btn{ font-size:13.5px; padding:12px 12px; min-height:46px; color:var(--xred); }
+  .tool-btn{ font-size:15px; padding:14px 12px; min-height:52px; color:var(--xred); }
   .tool-btn .icon{ font-size:1.15em; }
-  [id^="lt-"]{ font-size:13px !important; padding:8px 6px !important; letter-spacing:.03em; }  /* center live-tabs: bigger & readable */
+  [id^="lt-"]{ font-size:14px !important; padding:10px 8px !important; letter-spacing:.03em; }  /* center live-tabs: bigger & readable */
   #nav{ flex-wrap:wrap; row-gap:4px; }   /* bigger tabs wrap instead of clipping RADAR off the edge */
-  #statusbar{ font-size:12px; padding:7px 16px; }
+  #statusbar{ font-size:13px; padding:9px 16px; }
 </style>
 </head>
 <body>
