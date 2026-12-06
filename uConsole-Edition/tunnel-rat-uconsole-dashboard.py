@@ -6855,7 +6855,8 @@ IP mappings on the LAN"><span class="icon">📋</span>ARP Table</button>
         </div>
       </div>
     </div>
-    <div id="output-zone" style="display:flex;flex-direction:column;height:280px;border-top:2px solid var(--dred);background:rgba(4,0,0,0.6)">
+    <div id="center-resizer" title="Drag to resize — pull down for a bigger PortaPack screen (double-click to reset)" style="height:9px;flex-shrink:0;cursor:row-resize;background:repeating-linear-gradient(90deg,var(--dred) 0 11px,transparent 11px 22px);border-top:1px solid var(--border);border-bottom:1px solid var(--border);touch-action:none"></div>
+    <div id="output-zone" style="display:flex;flex-direction:column;height:280px;min-height:0;border-top:2px solid var(--dred);background:rgba(4,0,0,0.6)">
       <div id="tool-info" style="flex:1;overflow-y:auto;padding:14px 16px;font-size:.82em;line-height:1.6;color:var(--dim)">
         <div style="color:var(--red);font-size:1.1em;letter-spacing:.1em;margin-bottom:6px">TOOL REFERENCE</div>
         <div style="color:var(--dim)">Click any tool button to see what it does, the command it runs,
@@ -9487,6 +9488,28 @@ setInterval(()=>{
 document.addEventListener('DOMContentLoaded',()=>{ rmRefresh(); trunkLoadCfg(); twLoad(); fwList(); });
 const _origSwitchTab=switchTab;
 switchTab=function(id,btn){ _origSwitchTab(id,btn); if(id==='radio'){ rmRefresh(); } if(id==='portapack'){ rmRefresh(); fwList(); } };
+/* Draggable divider: resize the TOOL REFERENCE box so the PortaPack screen can go full-size */
+(function(){
+  function init(){
+    const rz=document.getElementById('center-resizer');
+    const oz=document.getElementById('output-zone');
+    const ct=document.getElementById('center');
+    if(!rz||!oz||!ct) return;
+    try{ const h=parseInt(localStorage.getItem('tr-output-h')||''); if(h>0) oz.style.height=h+'px'; }catch(e){}
+    let drag=false;
+    const clamp=h=>{ const max=Math.max(120, ct.clientHeight-140); return Math.max(56, Math.min(h, max)); };
+    const move=e=>{ if(!drag) return; const y=(e.touches?e.touches[0].clientY:e.clientY);
+      const r=ct.getBoundingClientRect(); oz.style.height=clamp(r.bottom-y)+'px'; if(e.cancelable) e.preventDefault(); };
+    const up=()=>{ if(!drag) return; drag=false; document.body.style.userSelect='';
+      try{ localStorage.setItem('tr-output-h', parseInt(oz.style.height)||280); }catch(e){} };
+    const down=e=>{ drag=true; document.body.style.userSelect='none'; if(e.cancelable) e.preventDefault(); };
+    rz.addEventListener('mousedown',down); rz.addEventListener('touchstart',down,{passive:false});
+    window.addEventListener('mousemove',move); window.addEventListener('touchmove',move,{passive:false});
+    window.addEventListener('mouseup',up); window.addEventListener('touchend',up);
+    rz.addEventListener('dblclick',()=>{ oz.style.height='280px'; try{localStorage.removeItem('tr-output-h');}catch(e){} });
+  }
+  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',init); else init();
+})();
 </script>
 </body>
 </html>'''
