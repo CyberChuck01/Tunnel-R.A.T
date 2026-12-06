@@ -5732,6 +5732,7 @@ html,body{max-width:100%;overflow-x:hidden}
   .tab-btn.active{ box-shadow:0 0 12px rgba(255,80,80,.55); }
   .tool-btn{ font-size:13.5px; padding:12px 12px; min-height:46px; color:var(--xred); }
   .tool-btn .icon{ font-size:1.15em; }
+  [id^="lt-"]{ font-size:13px !important; padding:8px 6px !important; letter-spacing:.03em; }  /* center live-tabs: bigger & readable */
   #nav{ flex-wrap:wrap; row-gap:4px; }   /* bigger tabs wrap instead of clipping RADAR off the edge */
   #statusbar{ font-size:12px; padding:7px 16px; }
 </style>
@@ -6728,11 +6729,11 @@ IP mappings on the LAN"><span class="icon">📋</span>ARP Table</button>
         <!-- Live feed tabs -->
         <div style="display:flex;border-bottom:1px solid var(--border);background:#050000;flex-shrink:0">
           <button onclick="setLiveTab('network')" id="lt-network" style="flex:1;background:var(--ddim);border:none;border-right:1px solid var(--border);color:var(--red);padding:4px;font-family:monospace;font-size:.72em;cursor:pointer">📡 NETWORK</button>
-          <button onclick="setLiveTab('capture')" id="lt-capture" style="flex:1;background:transparent;border:none;border-right:1px solid var(--border);color:var(--border);padding:4px;font-family:monospace;font-size:.72em;cursor:pointer">📦 CAPTURE</button>
-          <button onclick="setLiveTab('pcaps')"   id="lt-pcaps"   style="flex:1;background:transparent;border:none;border-right:1px solid var(--border);color:var(--border);padding:4px;font-family:monospace;font-size:.72em;cursor:pointer">💾 PCAPS</button>
-          <button onclick="setLiveTab('pineapple')" id="lt-pineapple" style="flex:1;background:transparent;border:none;color:var(--border);padding:4px;font-family:monospace;font-size:.72em;cursor:pointer">🍍 PAGER</button>
-          <button onclick="setLiveTab('ppscreen')" id="lt-ppscreen" style="flex:1;background:transparent;border:none;border-left:1px solid var(--border);color:var(--border);padding:4px;font-family:monospace;font-size:.72em;cursor:pointer">📟 SCREEN</button>
-          <button onclick="setLiveTab('spectrum')" id="lt-spectrum" style="flex:1;background:transparent;border:none;border-left:1px solid var(--border);color:var(--border);padding:4px;font-family:monospace;font-size:.72em;cursor:pointer">📈 SPECTRUM</button>
+          <button onclick="setLiveTab('capture')" id="lt-capture" style="flex:1;background:transparent;border:none;border-right:1px solid var(--border);color:var(--dim);padding:4px;font-family:monospace;font-size:.72em;cursor:pointer">📦 CAPTURE</button>
+          <button onclick="setLiveTab('pcaps')"   id="lt-pcaps"   style="flex:1;background:transparent;border:none;border-right:1px solid var(--border);color:var(--dim);padding:4px;font-family:monospace;font-size:.72em;cursor:pointer">💾 PCAPS</button>
+          <button onclick="setLiveTab('pineapple')" id="lt-pineapple" style="flex:1;background:transparent;border:none;color:var(--dim);padding:4px;font-family:monospace;font-size:.72em;cursor:pointer">🍍 PAGER</button>
+          <button onclick="setLiveTab('ppscreen')" id="lt-ppscreen" style="flex:1;background:transparent;border:none;border-left:1px solid var(--border);color:var(--dim);padding:4px;font-family:monospace;font-size:.72em;cursor:pointer">📟 SCREEN</button>
+          <button onclick="setLiveTab('spectrum')" id="lt-spectrum" style="flex:1;background:transparent;border:none;border-left:1px solid var(--border);color:var(--dim);padding:4px;font-family:monospace;font-size:.72em;cursor:pointer">📈 SPECTRUM</button>
         </div>
         <!-- Network panel -->
         <div id="lp-network" style="flex:1;overflow-y:auto;padding:10px;display:grid;grid-template-columns:1fr 1fr;gap:10px">
@@ -7800,7 +7801,7 @@ function setLiveTab(tab) {
   ['network','capture','pcaps','pineapple','ppscreen','spectrum'].forEach(t=>{
     document.getElementById('lp-'+t).style.display = t===tab ? (['capture','ppscreen','spectrum'].includes(t)?'flex':'block') : 'none';
     const btn = document.getElementById('lt-'+t);
-    if(btn) { btn.style.background = t===tab?'var(--ddim)':'transparent'; btn.style.color = t===tab?'var(--red)':'var(--border)'; }
+    if(btn) { btn.style.background = t===tab?'var(--ddim)':'transparent'; btn.style.color = t===tab?'var(--red)':'var(--dim)'; }
   });
   if(tab==='pcaps') loadPcapList();
 }
