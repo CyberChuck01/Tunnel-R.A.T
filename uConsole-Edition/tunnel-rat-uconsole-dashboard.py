@@ -491,15 +491,24 @@ def api_stats():
 
 @app.route('/api/interfaces')
 def api_interfaces():
+    """Currently-present physical interfaces (ethernet + wifi) for the capture
+    picker. Skips loopback and virtual devices (docker, veth, p2p-dev, bridges)
+    and anything no longer plugged in, so old test adapters drop off the list."""
+    out = []
     try:
-        r = subprocess.run(
-            "ip link show | grep -E '^[0-9]+:' | awk '{print $2}' | tr -d ':'",
-            shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=3)
-        ifaces = [i.strip() for i in r.stdout.decode().split('\n')
-                  if i.strip() and i.strip() != 'lo']
-        return jsonify({'interfaces': ifaces or ['eth0']})
-    except:
-        return jsonify({'interfaces': ['eth0']})
+        for dev in sorted(os.listdir('/sys/class/net')):
+            if dev == 'lo':
+                continue
+            if not os.path.exists(f'/sys/class/net/{dev}/device'):
+                continue  # virtual (docker0, p2p-dev-*, veth*, br-*) -> skip
+            if os.path.exists(f'/sys/class/net/{dev}/phy80211'):
+                role = 'AP' if dev == 'wlp1s0' else 'WiFi'
+            else:
+                role = 'Ethernet'
+            out.append({'iface': dev, 'role': role})
+    except Exception:
+        pass
+    return jsonify({'interfaces': out})
 
 # ── CLI ──────────────────────────────────────────────────────────────
 
@@ -1797,6 +1806,20 @@ def wifi_radio():
         pass
     return jsonify({'ok': True, 'mode': mode, 'adapter': adapter,
                     'ap_iface': AP_IFACE, 'auto': _svc_active('tunnel-rat-radio')})
+
+@app.route('/api/wifi/radio/toggle', methods=['POST'])
+def wifi_radio_toggle():
+    """Enable/disable the auto radio-role switch. Off = wlan0 stays a Wi-Fi
+    client and the tunnel-rat AP only comes up via the manual BROADCAST toggle."""
+    b = request.get_json(silent=True) or {}
+    on = bool(b.get('on'))
+    unit = 'tunnel-rat-radio'
+    try:
+        act = ['enable', '--now', unit] if on else ['disable', '--now', unit]
+        subprocess.run(['systemctl'] + act, capture_output=True, text=True, timeout=20)
+    except Exception as e:
+        return jsonify({'ok': False, 'error': str(e)})
+    return jsonify({'ok': True, 'auto': _svc_active(unit)})
 
 # ── Radar safe-list + detection tally (counter-surveillance) ─────────
 RADAR_SAFE_FILE = '/opt/tunnel-rat/config/safe-devices.txt'
@@ -5724,16 +5747,17 @@ html,body{max-width:100%;overflow-x:hidden}
     --sec:#ff7a7a; --tabc:#ff6a6a; --border:#6e2222; --dim:#8a3a3a; --ddim:#280a0a;
   }
   body{ font-family:"DejaVu Sans Mono","JetBrains Mono","Roboto Mono",ui-monospace,monospace;
-        font-size:15px; line-height:1.5; }
-  .section-label{ font-size:11px; color:#e8938c; letter-spacing:.12em; margin:14px 0 7px; }
+        font-size:17px; line-height:1.55; }
+  .section-label{ font-size:12px; color:#e8938c; letter-spacing:.12em; margin:14px 0 7px; }
   .dim{ color:#c87d78; }
-  .panel-title{ font-size:13.5px; color:var(--xred); padding-bottom:6px; margin-bottom:12px; }
-  .tab-btn{ font-size:13px; padding:10px 16px; letter-spacing:.04em; }
+  .panel-title{ font-size:15px; color:var(--xred); padding-bottom:6px; margin-bottom:12px; }
+  .tab-btn{ font-size:14px; padding:12px 18px; letter-spacing:.04em; }
   .tab-btn.active{ box-shadow:0 0 12px rgba(255,80,80,.55); }
-  .tool-btn{ font-size:13.5px; padding:12px 12px; min-height:46px; color:var(--xred); }
+  .tool-btn{ font-size:15px; padding:14px 12px; min-height:52px; color:var(--xred); }
   .tool-btn .icon{ font-size:1.15em; }
+  [id^="lt-"]{ font-size:14px !important; padding:10px 8px !important; letter-spacing:.03em; }  /* center live-tabs: bigger & readable */
   #nav{ flex-wrap:wrap; row-gap:4px; }   /* bigger tabs wrap instead of clipping RADAR off the edge */
-  #statusbar{ font-size:12px; padding:7px 16px; }
+  #statusbar{ font-size:13px; padding:9px 16px; }
 </style>
 </head>
 <body>
@@ -6344,6 +6368,9 @@ GPS-tagged .txt sidecar."><span class="icon">⏺</span>Record IQ → FILES</butt
       <div id="wifi-saved" class="wlist"></div>
       <div class="section-label">AUTO RADIO</div>
       <div id="wifi-radio-mode" class="wbox" style="font-size:.7em">checking…</div>
+      <div style="display:flex;gap:4px;margin-bottom:6px">
+        <button id="radio-toggle" class="tool-btn" style="margin:0;width:auto;min-width:120px" onclick="radioToggle()">—</button>
+      </div>
       <div class="section-label">TUNNEL-RAT AP</div>
       <div id="wifi-ap" class="wbox">—</div>
       <div style="display:flex;gap:4px;margin-bottom:5px">
@@ -6728,11 +6755,11 @@ IP mappings on the LAN"><span class="icon">📋</span>ARP Table</button>
         <!-- Live feed tabs -->
         <div style="display:flex;border-bottom:1px solid var(--border);background:#050000;flex-shrink:0">
           <button onclick="setLiveTab('network')" id="lt-network" style="flex:1;background:var(--ddim);border:none;border-right:1px solid var(--border);color:var(--red);padding:4px;font-family:monospace;font-size:.72em;cursor:pointer">📡 NETWORK</button>
-          <button onclick="setLiveTab('capture')" id="lt-capture" style="flex:1;background:transparent;border:none;border-right:1px solid var(--border);color:var(--border);padding:4px;font-family:monospace;font-size:.72em;cursor:pointer">📦 CAPTURE</button>
-          <button onclick="setLiveTab('pcaps')"   id="lt-pcaps"   style="flex:1;background:transparent;border:none;border-right:1px solid var(--border);color:var(--border);padding:4px;font-family:monospace;font-size:.72em;cursor:pointer">💾 PCAPS</button>
-          <button onclick="setLiveTab('pineapple')" id="lt-pineapple" style="flex:1;background:transparent;border:none;color:var(--border);padding:4px;font-family:monospace;font-size:.72em;cursor:pointer">🍍 PAGER</button>
-          <button onclick="setLiveTab('ppscreen')" id="lt-ppscreen" style="flex:1;background:transparent;border:none;border-left:1px solid var(--border);color:var(--border);padding:4px;font-family:monospace;font-size:.72em;cursor:pointer">📟 SCREEN</button>
-          <button onclick="setLiveTab('spectrum')" id="lt-spectrum" style="flex:1;background:transparent;border:none;border-left:1px solid var(--border);color:var(--border);padding:4px;font-family:monospace;font-size:.72em;cursor:pointer">📈 SPECTRUM</button>
+          <button onclick="setLiveTab('capture')" id="lt-capture" style="flex:1;background:transparent;border:none;border-right:1px solid var(--border);color:var(--dim);padding:4px;font-family:monospace;font-size:.72em;cursor:pointer">📦 CAPTURE</button>
+          <button onclick="setLiveTab('pcaps')"   id="lt-pcaps"   style="flex:1;background:transparent;border:none;border-right:1px solid var(--border);color:var(--dim);padding:4px;font-family:monospace;font-size:.72em;cursor:pointer">💾 PCAPS</button>
+          <button onclick="setLiveTab('pineapple')" id="lt-pineapple" style="flex:1;background:transparent;border:none;color:var(--dim);padding:4px;font-family:monospace;font-size:.72em;cursor:pointer">🍍 PAGER</button>
+          <button onclick="setLiveTab('ppscreen')" id="lt-ppscreen" style="flex:1;background:transparent;border:none;border-left:1px solid var(--border);color:var(--dim);padding:4px;font-family:monospace;font-size:.72em;cursor:pointer">📟 SCREEN</button>
+          <button onclick="setLiveTab('spectrum')" id="lt-spectrum" style="flex:1;background:transparent;border:none;border-left:1px solid var(--border);color:var(--dim);padding:4px;font-family:monospace;font-size:.72em;cursor:pointer">📈 SPECTRUM</button>
         </div>
         <!-- Network panel -->
         <div id="lp-network" style="flex:1;overflow-y:auto;padding:10px;display:grid;grid-template-columns:1fr 1fr;gap:10px">
@@ -6767,9 +6794,7 @@ IP mappings on the LAN"><span class="icon">📋</span>ARP Table</button>
               <option value="bettercap-sniff">Bettercap sniff</option>
             </select>
             <select id="cap-iface" style="background:#0a0000;border:1px solid var(--border);color:#cc2222;font-family:monospace;font-size:.75em;padding:3px">
-              <option value="end0">end0 (Ethernet)</option>
-              <option value="wlp1s0">wlp1s0 (AP)</option>
-              <option value="wlx7cf17e188725">wlx (TP-Link)</option>
+              <option value="">— select adapter —</option>
             </select>
             <input id="cap-filter" placeholder="filter e.g. port 80" style="flex:1;background:#0a0000;border:1px solid var(--border);color:#cc2222;font-family:monospace;font-size:.75em;padding:3px 6px;min-width:80px">
             <button onclick="startCapture()" style="background:var(--card);border:1px solid var(--dred);color:var(--red);padding:3px 10px;font-family:monospace;font-size:.75em;cursor:pointer">▶ START</button>
@@ -6830,7 +6855,8 @@ IP mappings on the LAN"><span class="icon">📋</span>ARP Table</button>
         </div>
       </div>
     </div>
-    <div id="output-zone" style="display:flex;flex-direction:column;height:280px;border-top:2px solid var(--dred);background:rgba(4,0,0,0.6)">
+    <div id="center-resizer" title="Drag to resize — pull down for a bigger PortaPack screen (double-click to reset)" style="height:9px;flex-shrink:0;cursor:row-resize;background:repeating-linear-gradient(90deg,var(--dred) 0 11px,transparent 11px 22px);border-top:1px solid var(--border);border-bottom:1px solid var(--border);touch-action:none"></div>
+    <div id="output-zone" style="display:flex;flex-direction:column;height:280px;min-height:0;border-top:2px solid var(--dred);background:rgba(4,0,0,0.6)">
       <div id="tool-info" style="flex:1;overflow-y:auto;padding:14px 16px;font-size:.82em;line-height:1.6;color:var(--dim)">
         <div style="color:var(--red);font-size:1.1em;letter-spacing:.1em;margin-bottom:6px">TOOL REFERENCE</div>
         <div style="color:var(--dim)">Click any tool button to see what it does, the command it runs,
@@ -7800,9 +7826,10 @@ function setLiveTab(tab) {
   ['network','capture','pcaps','pineapple','ppscreen','spectrum'].forEach(t=>{
     document.getElementById('lp-'+t).style.display = t===tab ? (['capture','ppscreen','spectrum'].includes(t)?'flex':'block') : 'none';
     const btn = document.getElementById('lt-'+t);
-    if(btn) { btn.style.background = t===tab?'var(--ddim)':'transparent'; btn.style.color = t===tab?'var(--red)':'var(--border)'; }
+    if(btn) { btn.style.background = t===tab?'var(--ddim)':'transparent'; btn.style.color = t===tab?'var(--red)':'var(--dim)'; }
   });
   if(tab==='pcaps') loadPcapList();
+  if(tab==='capture') loadCapIfaces();
 }
 
 // Live capture
@@ -8136,6 +8163,17 @@ function loadAdapters(){
     sel.value=cur;
   }).catch(()=>{});
 }
+function loadCapIfaces(){
+  const sel=document.getElementById('cap-iface'); if(!sel) return;
+  const cur=sel.value;
+  fetch('/api/interfaces',{headers:{'X-API-Key':TR_KEY}}).then(r=>r.json()).then(d=>{
+    const list=d.interfaces||[];
+    sel.innerHTML = list.length ? '' : '<option value="">— no adapter —</option>';
+    list.forEach(a=>{ const o=document.createElement('option');
+      o.value=a.iface; o.textContent=a.iface+(a.role?(' ('+a.role+')'):''); sel.appendChild(o); });
+    if(cur && [...sel.options].some(o=>o.value===cur)) sel.value=cur;
+  }).catch(()=>{});
+}
 function setAdapter(){
   const sel=document.getElementById('adapter-sel');
   _adapter=sel?sel.value:'';
@@ -8424,6 +8462,8 @@ function radioMode(){
   const el=document.getElementById('wifi-radio-mode'); if(!el) return;
   fetch('/api/wifi/radio',{headers:{'X-API-Key':TR_KEY}}).then(r=>r.json()).then(d=>{
     if(!d.ok){ el.textContent='—'; return; }
+    const tb=document.getElementById('radio-toggle');
+    if(tb){ tb.dataset.on=d.auto?'1':'0'; tb.textContent=d.auto?'■ AUTO: ON':'AUTO: OFF'; tb.style.color=d.auto?'#33ff66':''; tb.disabled=false; }
     if(!d.auto){ el.innerHTML='<span style="color:var(--border)">auto-switch service off — AP is manual</span>'; return; }
     const m=(d.mode||'').split(':')[0];
     if(m==='ap'){
@@ -8434,6 +8474,14 @@ function radioMode(){
       el.textContent='starting…';
     }
   }).catch(()=>{ el.textContent='—'; });
+}
+
+function radioToggle(){
+  const btn=document.getElementById('radio-toggle'); if(!btn) return;
+  const turningOn = btn.dataset.on!=='1';
+  if(turningOn && !confirm('Enable auto-radio? Whenever a USB Wi-Fi adapter is plugged in, wlan0 will automatically switch to the tunnel-rat AP (dropping your Wi-Fi uplink) and use the adapter to scan. Turn off to keep wlan0 as your Wi-Fi client unless you broadcast the AP manually.')) return;
+  btn.disabled=true; btn.textContent='…';
+  postJSON('/api/wifi/radio/toggle',{on:turningOn}).then(d=>{ radioMode(); }).catch(()=>{ radioMode(); });
 }
 
 // ---- RADAR — one sweep over every adapter's signals ----
@@ -9440,6 +9488,28 @@ setInterval(()=>{
 document.addEventListener('DOMContentLoaded',()=>{ rmRefresh(); trunkLoadCfg(); twLoad(); fwList(); });
 const _origSwitchTab=switchTab;
 switchTab=function(id,btn){ _origSwitchTab(id,btn); if(id==='radio'){ rmRefresh(); } if(id==='portapack'){ rmRefresh(); fwList(); } };
+/* Draggable divider: resize the TOOL REFERENCE box so the PortaPack screen can go full-size */
+(function(){
+  function init(){
+    const rz=document.getElementById('center-resizer');
+    const oz=document.getElementById('output-zone');
+    const ct=document.getElementById('center');
+    if(!rz||!oz||!ct) return;
+    try{ const h=parseInt(localStorage.getItem('tr-output-h')||''); if(h>0) oz.style.height=h+'px'; }catch(e){}
+    let drag=false;
+    const clamp=h=>{ const max=Math.max(120, ct.clientHeight-140); return Math.max(56, Math.min(h, max)); };
+    const move=e=>{ if(!drag) return; const y=(e.touches?e.touches[0].clientY:e.clientY);
+      const r=ct.getBoundingClientRect(); oz.style.height=clamp(r.bottom-y)+'px'; if(e.cancelable) e.preventDefault(); };
+    const up=()=>{ if(!drag) return; drag=false; document.body.style.userSelect='';
+      try{ localStorage.setItem('tr-output-h', parseInt(oz.style.height)||280); }catch(e){} };
+    const down=e=>{ drag=true; document.body.style.userSelect='none'; if(e.cancelable) e.preventDefault(); };
+    rz.addEventListener('mousedown',down); rz.addEventListener('touchstart',down,{passive:false});
+    window.addEventListener('mousemove',move); window.addEventListener('touchmove',move,{passive:false});
+    window.addEventListener('mouseup',up); window.addEventListener('touchend',up);
+    rz.addEventListener('dblclick',()=>{ oz.style.height='280px'; try{localStorage.removeItem('tr-output-h');}catch(e){} });
+  }
+  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',init); else init();
+})();
 </script>
 </body>
 </html>'''

@@ -544,9 +544,10 @@ RestartSec=5
 WantedBy=multi-user.target
 EOF
   systemctl daemon-reload
-  systemctl enable --now tunnel-rat-radio >/dev/null 2>&1 \
-    && say "  auto radio watcher running" \
-    || warn "  could not start tunnel-rat-radio (check: journalctl -u tunnel-rat-radio)"
+  # Installed OFF by default — wlan0 stays a Wi-Fi client; the user turns the
+  # auto radio-role switch (and thus the tunnel-rat AP) on from the WiFi tab.
+  systemctl disable --now tunnel-rat-radio >/dev/null 2>&1 || true
+  say "  auto radio watcher installed (OFF by default — toggle on from the WiFi tab)"
 fi
 
 # ---------------------------------------------------------------------
