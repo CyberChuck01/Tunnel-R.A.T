@@ -121,6 +121,13 @@ apt_try git curl wget ca-certificates gnupg lsb-release \
   pciutils jq figlet tmux unzip xz-utils \
   || warn "Some base utilities failed — check $LOG"
 
+# v22 parity deps: Media (mpv), Voice (numpy), evidence bundle (zip), duress
+# vault (cryptsetup), NFC auto-detect (libnfc-bin), BLE jam-rate (bluez).
+apt_try mpv zip cryptsetup python3-numpy libnfc-bin bluez \
+  || warn "Some parity deps failed — check $LOG"
+have yt-dlp || apt_try yt-dlp \
+  || warn "yt-dlp not in apt (MEDIA/YouTube) — install later with: pipx install yt-dlp"
+
 # ---------------------------------------------------------------------
 # 3. Offensive / recon tooling  (install only what's MISSING)
 # ---------------------------------------------------------------------
@@ -391,6 +398,19 @@ _put deauth.sh                      "${BUILD_DIR}/deauth.sh"               "$RUN
 _put wardrive-logger.sh             "${BUILD_DIR}/wardrive-logger.sh"      "$RUN_USER"
 _put rogue-ap.sh                    "${BUILD_DIR}/rogue-ap.sh"             "$RUN_USER"
 
+# v22 parity companions — the dashboard (root) calls these directly from /opt.
+_put tunnel-rat-uconsole-comms.py            "${OPT_DIR}/tunnel-rat-uconsole-comms.py"            "$RUN_USER"
+_put tunnel-rat-uconsole-ratmail-listener.py "${OPT_DIR}/tunnel-rat-uconsole-ratmail-listener.py" "$RUN_USER"
+_put tunnel-rat-uconsole-burn.sh             "${OPT_DIR}/tunnel-rat-uconsole-burn.sh"             "$RUN_USER"
+_put tunnel-rat-uconsole-bundle.py           "${OPT_DIR}/tunnel-rat-uconsole-bundle.py"           "$RUN_USER"
+_put tunnel-rat-uconsole-sched.py            "${OPT_DIR}/tunnel-rat-uconsole-sched.py"            "$RUN_USER"
+_put tunnel-rat-uconsole-jamdet.py           "${OPT_DIR}/tunnel-rat-uconsole-jamdet.py"           "$RUN_USER"
+_put tunnel-rat-uconsole-voice.py            "${OPT_DIR}/tunnel-rat-uconsole-voice.py"            "$RUN_USER"
+_put tunnel-rat-uconsole-youtube.py          "${OPT_DIR}/tunnel-rat-uconsole-youtube.py"          "$RUN_USER"
+_put tunnel-rat-uconsole-pipack.py           "${OPT_DIR}/tunnel-rat-uconsole-pipack.py"           "$RUN_USER"
+_put tunnel-rat-uconsole-games.sh            "${OPT_DIR}/tunnel-rat-uconsole-games.sh"            "$RUN_USER"
+chmod +x "${OPT_DIR}"/tunnel-rat-uconsole-*.sh "${OPT_DIR}"/tunnel-rat-uconsole-*.py 2>/dev/null || true
+
 # The dashboard shells to ~/tunnel-rat-build/*.sh. The service sets HOME to
 # the run user above, but if the dashboard is ever launched as root (HOME=/root),
 # mirror the build dir there too so those buttons still resolve.
@@ -584,6 +604,52 @@ WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
 systemctl enable tunnel-rat >/dev/null 2>&1 || true
+
+# ---------------------------------------------------------------------
+# 12b. Parity services — Rat Mail listener (port 8765) + unattended scheduler
+# ---------------------------------------------------------------------
+say "Parity services (Rat Mail listener + scheduler)…"
+mkdir -p "${OPT_DIR}/comms/inbox" "${OPT_DIR}/pgp/gnupg" "${OPT_DIR}/sched" \
+         "${OPT_DIR}/evidence" "${CAP_DIR}/jamdet"
+chmod 700 "${OPT_DIR}/pgp/gnupg" 2>/dev/null || true
+chown -R "$RUN_USER":"$RUN_USER" "${OPT_DIR}/comms" "${OPT_DIR}/sched" \
+         "${OPT_DIR}/evidence" 2>/dev/null || true
+
+cat > /etc/systemd/system/tunnel-rat-ratmail.service <<EOF
+[Unit]
+Description=Tunnel R.A.T. Rat Mail listener (uConsole)
+After=network.target
+[Service]
+ExecStart=/usr/bin/python3 ${OPT_DIR}/tunnel-rat-uconsole-ratmail-listener.py
+Restart=on-failure
+RestartSec=4
+Environment=TR_GNUPGHOME=${OPT_DIR}/pgp/gnupg
+Environment=TR_MAIL_INBOX=${OPT_DIR}/comms/inbox
+Environment=TR_MAIL_NAME=${OPT_DIR}/comms/myname
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat > /etc/systemd/system/tunnel-rat-sched.service <<EOF
+[Unit]
+Description=Tunnel R.A.T. scheduled-scan dispatcher (uConsole)
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 ${OPT_DIR}/tunnel-rat-uconsole-sched.py run
+EOF
+cat > /etc/systemd/system/tunnel-rat-sched.timer <<EOF
+[Unit]
+Description=Run Tunnel R.A.T. scheduled scans every 5 minutes
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+[Install]
+WantedBy=timers.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now tunnel-rat-ratmail >/dev/null 2>&1 || true
+systemctl enable --now tunnel-rat-sched.timer >/dev/null 2>&1 || true
 
 # ---------------------------------------------------------------------
 # 13. Desktop launcher (keeps your LXDE desktop; opens the dashboard)

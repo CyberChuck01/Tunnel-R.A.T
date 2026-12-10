@@ -1,9 +1,26 @@
 #!/usr/bin/env python3
-# Device: Tunnel R.A.T. (ClockworkPi uConsole / CM4) - main dashboard (v20: radio manager)
+# Device: Tunnel R.A.T. (ClockworkPi uConsole / CM4) - main dashboard (v22: parity)
 # Ported from the NanoPi Zero2 v19 dashboard, UI preserved 1:1. Environment
 # (user=dragon, /opt/tunnel-rat tree, wlan0, /dev/portapack) set up by the
 # tunnel-rat-uconsole installer + systemd service.
 """
+Tunnel R.A.T. Dashboard v22 (uConsole)
++ PARITY PASS — brings the uConsole level with the Cardputer Zero + T-Embed
+  CC1101 builds. New tabs/backends:
+    COMMS    - Rat Mail: PGP peer messaging over WiFi (listener on :8765),
+               interoperable with the Cardputer/NanoPi Rat Mail.
+    SECURITY - unattended scheduler (RTC-free systemd timer), hashed+GPS-tagged
+               evidence bundles, and the "burn the house down" duress wipe
+               (code-gated scorched earth + optional LUKS vault).
+    JAMMER   - passive interference detector: WiFi noise floor + busy%, BLE
+               advert-rate, and HackRF 2.4 GHz wideband occupancy.
+    MEDIA    - YouTube on the uConsole screen (yt-dlp+mpv), voice-passphrase
+               unlock (numpy DTW), and the DOS games (Wolf3D/Doom/Catacomb
+               Abyss/Prince of Persia/Xargon).
+    PIPACK   - remote control of the PiPack wardrive rig.
+    CC1101/NFC/NRF24/IR/CAMERA/LORA - stubbed tabs, auto-enable via /api/hw/detect
+               when the matching hardware is attached (greyed out otherwise).
+
 Tunnel R.A.T. Dashboard v21 (uConsole)
 + RADAR SDR LAYERS (toggles on the RADAR tab): Sub-GHz devices (rtl_433 on
   433.92/315 — TPMS tire sensors drawn as diamonds, remotes, sensors, with
@@ -5573,6 +5590,211 @@ except Exception:
 def fz_link_status():
     return jsonify(FZ_PEER.status())
 
+# ============================================================================
+# v22 PARITY ADD-ONS — bring the uConsole level with the Cardputer Zero + T-Embed.
+#   Comms/RatMail · Security (duress wipe / evidence bundle / scheduler) ·
+#   Jammer detection (iw + BLE + HackRF) · Media (voice / YouTube / games) ·
+#   PiPack remote · hardware stubs (CC1101/NFC/NRF24/IR/camera/LoRa) with
+#   auto-detect. Companions live in /opt/tunnel-rat; the dashboard shells out
+#   and relays their JSON — same localhost-trusted stance as /api/wifi/status.
+# ============================================================================
+import json as _json
+PARITY_DIR = '/opt/tunnel-rat'
+
+def _P(name):
+    return os.path.join(PARITY_DIR, name)
+
+def _run(args, stdin=None, timeout=180):
+    import subprocess
+    try:
+        r = subprocess.run(args, input=stdin, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout, r.stderr
+    except Exception as e:
+        return 1, '', str(e)
+
+def _cjson(args, stdin=None, timeout=180):
+    rc, o, e = _run(args, stdin, timeout)
+    try:
+        return _json.loads(o or '{}')
+    except Exception:
+        return {'err': (e or o or 'no output').strip()[-400:]}
+
+# ---- COMMS / Rat Mail (PGP peer messaging) --------------------------------
+@app.route('/api/comms/<action>', methods=['GET', 'POST'])
+def api_comms(action):
+    py = ['python3', _P('tunnel-rat-uconsole-comms.py')]
+    if action in ('status', 'contacts', 'inbox', 'mypub'):
+        return jsonify(_cjson(py + [action]))
+    b = request.get_json(silent=True) or {}
+    if action == 'setname':
+        return jsonify(_cjson(py + ['setname', str(b.get('name', 'TunnelRat'))]))
+    if action == 'genkey':
+        return jsonify(_cjson(py + ['genkey', str(b.get('name', 'TunnelRat'))], timeout=180))
+    if action == 'addcontact':
+        return jsonify(_cjson(py + ['addcontact', str(b.get('ip', ''))]))
+    if action == 'delcontact':
+        return jsonify(_cjson(py + ['delcontact', str(b.get('fpr', ''))]))
+    if action == 'send':
+        return jsonify(_cjson(py + ['send', str(b.get('fpr', '')), str(b.get('ip', ''))],
+                              stdin=str(b.get('text', ''))))
+    if action == 'read':
+        return jsonify(_cjson(py + ['read', str(b.get('id', ''))]))
+    if action == 'del':
+        return jsonify(_cjson(py + ['del', str(b.get('id', ''))]))
+    return jsonify({'err': 'unknown action'}), 400
+
+# ---- SECURITY: duress wipe / evidence bundle / scheduler ------------------
+@app.route('/api/security/wipe/<action>', methods=['GET', 'POST'])
+def api_wipe(action):
+    sh = ['bash', _P('tunnel-rat-uconsole-burn.sh')]
+    if action == 'status':
+        rc, o, e = _run(sh + ['--status'])
+        return jsonify({'text': o + e, 'hascode': _run(sh + ['--has-code'])[0] == 0})
+    b = request.get_json(silent=True) or {}
+    if action == 'setcode':
+        code = str(b.get('code', ''))
+        rc, o, e = _run(sh + ['--set-code'], stdin=code + '\n' + code + '\n')
+        return jsonify({'ok': rc == 0, 'msg': (o + e).strip()})
+    if action == 'initvault':
+        rc, o, e = _run(sh + ['--init-vault', str(int(b.get('mb', 1024)))], timeout=600)
+        return jsonify({'ok': rc == 0, 'msg': (o + e).strip()})
+    if action == 'arm':
+        # Detached: the box shreds itself and reboots into a brick. A wrong code
+        # just exits (the browser's flames cover looks the same either way).
+        import subprocess
+        p = subprocess.Popen(sh + ['--armed'], stdin=subprocess.PIPE)
+        try:
+            p.stdin.write((str(b.get('code', '')) + '\n').encode()); p.stdin.flush()
+        except Exception:
+            pass
+        return jsonify({'ok': True, 'armed': True})
+    return jsonify({'err': 'unknown'}), 400
+
+@app.route('/api/security/bundle/<action>', methods=['GET', 'POST'])
+def api_bundle(action):
+    py = ['python3', _P('tunnel-rat-uconsole-bundle.py')]
+    if action == 'list':
+        return jsonify(_cjson(py + ['list']))
+    if action == 'make':
+        return jsonify(_cjson(py + ['make'], timeout=300))
+    return jsonify({'err': 'unknown'}), 400
+
+@app.route('/api/security/sched/<action>', methods=['GET', 'POST'])
+def api_sched(action):
+    py = ['python3', _P('tunnel-rat-uconsole-sched.py')]
+    if action in ('list', 'types'):
+        rc, o, e = _run(py + [action])
+        return jsonify({'text': o + e})
+    b = request.get_json(silent=True) or {}
+    if action == 'add':
+        rc, o, e = _run(py + ['add', str(b.get('name', 'job')),
+                              str(int(b.get('mins', 30))), str(b.get('type', 'wifi'))])
+        return jsonify({'ok': rc == 0, 'text': (o + e).strip()})
+    if action == 'remove':
+        rc, o, e = _run(py + ['remove', str(b.get('name', ''))])
+        return jsonify({'ok': rc == 0, 'text': (o + e).strip()})
+    if action == 'log':
+        rc, o, e = _run(py + ['log', str(b.get('name', ''))])
+        return jsonify({'text': o + e})
+    return jsonify({'err': 'unknown'}), 400
+
+# ---- JAMMER / interference detector ---------------------------------------
+@app.route('/api/jammer/<action>')
+def api_jammer(action):
+    py = ['python3', _P('tunnel-rat-uconsole-jamdet.py')]
+    if action in ('scan', 'baseline'):
+        return jsonify(_cjson(py + [action], timeout=30))
+    return jsonify({'err': 'unknown'}), 400
+
+# ---- MEDIA: YouTube / voice unlock / games --------------------------------
+@app.route('/api/media/youtube/<action>', methods=['GET', 'POST'])
+def api_youtube(action):
+    py = ['python3', _P('tunnel-rat-uconsole-youtube.py')]
+    b = request.get_json(silent=True) or {}
+    if action == 'search':
+        q = str(b.get('q') or request.args.get('q', 'tunnel rat'))
+        return jsonify(_cjson(py + ['search', q], timeout=60))
+    if action == 'play':
+        return jsonify(_cjson(py + ['play', str(b.get('url', ''))], timeout=20))
+    if action == 'stop':
+        return jsonify(_cjson(py + ['stop']))
+    return jsonify({'err': 'unknown'}), 400
+
+@app.route('/api/media/voice/<action>', methods=['GET', 'POST'])
+def api_voice(action):
+    py = ['python3', _P('tunnel-rat-uconsole-voice.py')]
+    if action == 'status':
+        rc, o, e = _run(py + ['status'])
+        return jsonify({'text': o + e})
+    if action == 'enroll':
+        rc, o, e = _run(py + ['enroll'], timeout=90)
+        return jsonify({'text': o + e})
+    if action == 'verify':
+        rc, o, e = _run(py + ['verify'], timeout=30)
+        return jsonify({'text': o + e, 'pass': 'PASS' in o})
+    if action == 'clear':
+        rc, o, e = _run(py + ['clear'])
+        return jsonify({'text': o + e})
+    return jsonify({'err': 'unknown'}), 400
+
+@app.route('/api/games/<action>', methods=['GET', 'POST'])
+def api_games(action):
+    sh = ['bash', _P('tunnel-rat-uconsole-games.sh')]
+    if action == 'list':
+        return jsonify(_cjson(sh + ['list']))
+    b = request.get_json(silent=True) or {}
+    if action == 'play':
+        return jsonify(_cjson(sh + ['play', str(b.get('id', ''))], timeout=20))
+    if action == 'install':
+        import subprocess
+        subprocess.Popen(sh + ['install'])
+        return jsonify({'ok': True, 'msg': 'installing in the background — refresh in a few minutes'})
+    return jsonify({'err': 'unknown'}), 400
+
+# ---- PIPACK remote --------------------------------------------------------
+@app.route('/api/pipack/<action>', methods=['GET', 'POST'])
+def api_pipack(action):
+    py = ['python3', _P('tunnel-rat-uconsole-pipack.py')]
+    if action in ('status', 'live', 'adapters', 'files', 'wigle', 'orbic', 'ping'):
+        return jsonify(_cjson(py + [action], timeout=15))
+    b = request.get_json(silent=True) or {}
+    if action == 'config':
+        if b:
+            return jsonify(_cjson(py + ['config'] + [str(b.get(k, '')) for k in
+                           ('host', 'port', 'api_key', 'ssid', 'pass')]))
+        return jsonify(_cjson(py + ['config']))
+    if action == 'wardrive':
+        return jsonify(_cjson(py + ['wardrive', 'on' if b.get('on') else 'off']))
+    if action == 'upload':
+        return jsonify(_cjson(py + ['upload'], timeout=60))
+    if action == 'wigle-refresh':
+        return jsonify(_cjson(py + ['wigle-refresh'], timeout=30))
+    if action == 'power':
+        return jsonify(_cjson(py + ['power', str(b.get('action', 'reboot'))]))
+    if action == 'join':
+        return jsonify(_cjson(py + ['join'], timeout=30))
+    return jsonify({'err': 'unknown'}), 400
+
+# ---- Hardware auto-detect (for the stubbed modules) -----------------------
+@app.route('/api/hw/detect')
+def api_hw_detect():
+    import glob, shutil as _sh
+    spi = bool(glob.glob('/dev/spidev*'))
+    def _usb(sub):
+        try:
+            return sub.lower() in _run(['lsusb'], timeout=4)[1].lower()
+        except Exception:
+            return False
+    d = {
+        'cc1101': spi,                                  # CC1101 wants an SPI header
+        'nrf24': spi,                                   # nRF24 wants an SPI header
+        'nfc': bool(_sh.which('nfc-list')) and _run(['nfc-list'], timeout=5)[0] == 0,
+        'ir': bool(glob.glob('/dev/lirc*')),
+        'camera': bool(glob.glob('/dev/video*')),
+        'lora': _usb('lora') or spi,
+    }
+    return jsonify(d)
+
 HTML = r'''<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -5620,6 +5842,9 @@ body::before{display:none}
 .tool-btn:hover{background:var(--ddim);border-color:var(--dred);color:var(--red);box-shadow:0 0 6px var(--red)22}
 .tool-btn .icon{font-size:1em;min-width:18px}
 .section-label{color:var(--border);font-size:.7em;letter-spacing:.15em;margin:10px 0 6px;text-transform:uppercase}
+.hwstub{display:inline-block;font-size:.7em;letter-spacing:.06em;padding:3px 8px;border-radius:2px;margin-bottom:8px;border:1px solid var(--border);color:var(--dim)}
+.hwstub.on{border-color:#33ff66;color:#33ff66}
+.hwstub.off{border-color:var(--border);color:var(--dim)}
 
 /* Status items */
 .stat-row{display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid var(--card);font-size:.8em}
@@ -5782,6 +6007,17 @@ html,body{max-width:100%;overflow-x:hidden}
   <button class="tab-btn" onclick="switchTab('pineapple',this)">🍍 PINEAPPLE</button>
   <button class="tab-btn" onclick="switchTab('stingray',this)">📡 STINGRAY</button>
   <button class="tab-btn" onclick="switchTab('radar',this)">🛰 RADAR</button>
+  <button class="tab-btn" onclick="switchTab('comms',this)">📨 COMMS</button>
+  <button class="tab-btn" onclick="switchTab('security',this)">🔥 SECURITY</button>
+  <button class="tab-btn" onclick="switchTab('jammer',this)">🚨 JAMMER</button>
+  <button class="tab-btn" onclick="switchTab('media',this)">🎬 MEDIA</button>
+  <button class="tab-btn" onclick="switchTab('pipack',this)">🎒 PIPACK</button>
+  <button class="tab-btn" onclick="switchTab('cc1101',this)">📡 CC1101</button>
+  <button class="tab-btn" onclick="switchTab('nfc',this)">💳 NFC</button>
+  <button class="tab-btn" onclick="switchTab('nrf24',this)">🛸 NRF24</button>
+  <button class="tab-btn" onclick="switchTab('ir',this)">🔆 IR</button>
+  <button class="tab-btn" onclick="switchTab('camera',this)">📷 CAMERA</button>
+  <button class="tab-btn" onclick="switchTab('lora',this)">🌐 LORA</button>
   <button class="tab-btn" onclick="switchTab('cli',this)" style="margin-left:auto">▶ CLI</button>
   <button class="tab-btn" onclick="switchTab('files',this)">📁 FILES</button>
   <button class="tab-btn" onclick="switchTab('log',this)">📋 LOG</button>
@@ -6742,6 +6978,114 @@ IP mappings on the LAN"><span class="icon">📋</span>ARP Table</button>
       <div id="radar-list" style="font-size:.68em;color:var(--dim);max-height:34vh;overflow:auto"></div>
     </div>
 
+    <!-- ===== v22 PARITY TABS ===== -->
+    <div class="tab-content" id="left-comms">
+      <div class="panel-title">COMMS — Rat Mail (PGP peer messaging)</div>
+      <div style="font-size:.72em;color:var(--dim);margin-bottom:8px">Encrypted messages between Tunnel R.A.T. devices (uConsole ⇆ Cardputer ⇆ NanoPi) over WiFi. gpg does the crypto; only the recipient can read it.</div>
+      <div id="cm-status" style="font-size:.7em;color:var(--sec);margin-bottom:6px">…</div>
+      <div class="section-label">IDENTITY</div>
+      <div style="display:flex;gap:4px;margin:4px 0"><input id="cm-name" class="winput" placeholder="my mail name" style="flex:1"><button class="tool-btn" style="width:auto;margin:0" onclick="cmSetName()">Set</button></div>
+      <button class="tool-btn" onclick="cmGenKey()"><span class="icon">🔑</span>Generate my key</button>
+      <div class="section-label">CONTACTS</div>
+      <div style="display:flex;gap:4px;margin:4px 0"><input id="cm-ip" class="winput" placeholder="contact IP (fetches their key)" style="flex:1"><button class="tool-btn" style="width:auto;margin:0" onclick="cmAddContact()">＋</button></div>
+      <div id="cm-contacts" style="font-size:.68em;color:var(--dim)"></div>
+      <div class="section-label">COMPOSE</div>
+      <select id="cm-to" class="winput" style="width:100%;margin-bottom:4px"></select>
+      <textarea id="cm-text" class="winput" placeholder="message…" style="width:100%;height:70px;resize:vertical"></textarea>
+      <button class="tool-btn" onclick="cmSend()"><span class="icon">📨</span>Send encrypted</button>
+      <div class="section-label">INBOX</div>
+      <button class="tool-btn" style="width:auto;margin:0 0 4px" onclick="cmInbox()">↻ Refresh</button>
+      <div id="cm-inbox" style="font-size:.68em;color:var(--dim)"></div>
+      <div id="cm-read" class="term" style="margin-top:8px;max-height:200px;overflow:auto;white-space:pre-wrap;display:none"></div>
+      <div id="cm-msg" style="font-size:.68em;color:var(--dim);margin-top:6px"></div>
+    </div>
+
+    <div class="tab-content" id="left-security">
+      <div class="panel-title">SECURITY — scheduler · evidence · duress</div>
+      <div class="section-label">SCHEDULER (unattended scans)</div>
+      <div style="display:flex;gap:4px;margin:4px 0;flex-wrap:wrap">
+        <input id="sec-sname" class="winput" placeholder="name" style="flex:1 1 80px">
+        <input id="sec-smins" class="winput" placeholder="min" value="30" style="width:52px">
+        <select id="sec-stype" class="winput" style="flex:1 1 80px"><option>wifi</option><option>net</option><option>arp</option><option>ports</option><option>temp</option><option>uptime</option></select>
+        <button class="tool-btn" style="width:auto;margin:0" onclick="secSchedAdd()">＋</button>
+      </div>
+      <div id="sec-sched" class="term" style="max-height:120px;overflow:auto;white-space:pre-wrap;font-size:.66em"></div>
+      <div class="section-label">EVIDENCE BUNDLE</div>
+      <div style="font-size:.7em;color:var(--dim);margin-bottom:4px">Zip captures/ with a hashed, timestamped, GPS-tagged manifest.</div>
+      <button class="tool-btn" onclick="secBundle()"><span class="icon">📦</span>Build evidence bundle</button>
+      <div id="sec-bundles" style="font-size:.66em;color:var(--dim);margin-top:4px"></div>
+      <div class="section-label" style="color:var(--xred)">⚠ DURESS WIPE — "burn the house down"</div>
+      <div style="font-size:.68em;color:var(--xred);margin-bottom:4px">Scorched earth behind a code: vault key, boot sector, sensitive files, then the whole root partition. The SD/eMMC must be re-flashed. <b>No undo.</b></div>
+      <div id="sec-wipe-status" style="font-size:.66em;color:var(--dim);margin-bottom:4px"></div>
+      <div style="display:flex;gap:4px;margin:4px 0"><input id="sec-newcode" class="winput" type="password" placeholder="set/confirm duress code" style="flex:1"><button class="tool-btn" style="width:auto;margin:0" onclick="secSetCode()">Save code</button></div>
+      <button class="tool-btn" style="width:auto;margin:0 0 6px" onclick="secInitVault()">Init encrypted vault</button>
+      <div style="display:flex;gap:4px"><input id="sec-armcode" class="winput" type="password" placeholder="code to ARM" style="flex:1"><button class="tool-btn" style="width:auto;margin:0;border-color:var(--xred);color:var(--xred)" onclick="secArm()">🔥 ARM</button></div>
+      <div id="sec-msg" style="font-size:.68em;color:var(--dim);margin-top:6px"></div>
+    </div>
+
+    <div class="tab-content" id="left-jammer">
+      <div class="panel-title">JAMMER — interference detector (passive)</div>
+      <div style="font-size:.72em;color:var(--dim);margin-bottom:8px">The defensive inverse of a jammer — emits nothing. Watches the WiFi noise floor + channel busy, the BLE advert rate, and (if a HackRF is in SDR mode) true 2.4 GHz wideband occupancy. Baseline somewhere you trust, then watch for spikes.</div>
+      <div style="display:flex;gap:6px;margin-bottom:6px">
+        <button class="tool-btn" style="width:auto;margin:0" onclick="jamBaseline()">Set baseline</button>
+        <button class="tool-btn" style="width:auto;margin:0" onclick="jamScan()">Scan once</button>
+        <button class="tool-btn" style="width:auto;margin:0" onclick="jamWatch()" id="jam-watchbtn">▶ Watch</button>
+      </div>
+      <div id="jam-verdict" style="font-size:1.4em;letter-spacing:.1em;margin:6px 0">—</div>
+      <div id="jam-detail" class="term" style="max-height:220px;overflow:auto;white-space:pre-wrap;font-size:.7em"></div>
+    </div>
+
+    <div class="tab-content" id="left-media">
+      <div class="panel-title">MEDIA — YouTube · voice unlock · games</div>
+      <div class="section-label">YOUTUBE (plays on the uConsole screen)</div>
+      <div style="display:flex;gap:4px;margin:4px 0"><input id="md-yt" class="winput" placeholder="search YouTube…" style="flex:1" onkeydown="if(event.key==='Enter')mdYtSearch()"><button class="tool-btn" style="width:auto;margin:0" onclick="mdYtSearch()">🔍</button><button class="tool-btn" style="width:auto;margin:0" onclick="mdYtStop()">⏹</button></div>
+      <div id="md-yt-res" style="font-size:.68em;color:var(--dim);max-height:160px;overflow:auto"></div>
+      <div class="section-label">VOICE PASSPHRASE UNLOCK</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button class="tool-btn" style="width:auto;margin:0" onclick="mdVoice('enroll')">Enroll (×3)</button>
+        <button class="tool-btn" style="width:auto;margin:0" onclick="mdVoice('verify')">Verify</button>
+        <button class="tool-btn" style="width:auto;margin:0" onclick="mdVoice('status')">Status</button>
+        <button class="tool-btn" style="width:auto;margin:0" onclick="mdVoice('clear')">Clear</button>
+      </div>
+      <div id="md-voice" class="term" style="margin-top:4px;max-height:90px;overflow:auto;white-space:pre-wrap;font-size:.68em"></div>
+      <div class="section-label">GAMES</div>
+      <div id="md-games" style="font-size:.72em;color:var(--dim)"></div>
+      <button class="tool-btn" style="width:auto;margin:6px 0 0" onclick="mdGamesInstall()">⬇ Install games</button>
+      <div id="md-msg" style="font-size:.68em;color:var(--dim);margin-top:6px"></div>
+    </div>
+
+    <div class="tab-content" id="left-pipack">
+      <div class="panel-title">PIPACK — wardrive rig remote</div>
+      <div style="font-size:.72em;color:var(--dim);margin-bottom:6px">Drives the PiPack's remote server over its hotspot (nothing changes on the PiPack side).</div>
+      <div class="section-label">LINK</div>
+      <div style="display:flex;gap:4px;flex-wrap:wrap;margin:4px 0">
+        <input id="pp-host" class="winput" placeholder="host" value="10.3.141.1" style="flex:1 1 90px">
+        <input id="pp-port" class="winput" placeholder="port" value="8787" style="width:60px">
+        <input id="pp-key" class="winput" placeholder="api key" style="flex:1 1 90px">
+      </div>
+      <div style="display:flex;gap:4px;flex-wrap:wrap;margin:4px 0">
+        <input id="pp-ssid" class="winput" placeholder="hotspot SSID" value="PiPack" style="flex:1 1 90px">
+        <input id="pp-pass" class="winput" type="password" placeholder="hotspot pass" style="flex:1 1 90px">
+        <button class="tool-btn" style="width:auto;margin:0" onclick="ppConfig()">Save</button>
+        <button class="tool-btn" style="width:auto;margin:0" onclick="ppJoin()">Join</button>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin:6px 0">
+        <button class="tool-btn" style="width:auto;margin:0" onclick="ppStatusRefresh()">↻ Status</button>
+        <button class="tool-btn" style="width:auto;margin:0" onclick="ppWardrive(true)">▶ Wardrive</button>
+        <button class="tool-btn" style="width:auto;margin:0" onclick="ppWardrive(false)">⏹ Stop</button>
+        <button class="tool-btn" style="width:auto;margin:0" onclick="ppUpload()">⬆ WiGLE</button>
+      </div>
+      <div id="pp-status" class="term" style="max-height:240px;overflow:auto;white-space:pre-wrap;font-size:.68em">not linked</div>
+    </div>
+
+    <!-- hardware stub modules: visible but inert until the hardware is detected -->
+    <div class="tab-content" id="left-cc1101"><div class="panel-title">CC1101 — sub-GHz</div><div class="hwstub" id="hw-cc1101"></div><div style="font-size:.72em;color:var(--dim)">Scan/log, waterfall and a sub-GHz radar — the same tools as the Cardputer Zero / T-Embed CC1101. Needs a CC1101 on an SPI header. The uConsole covers sub-GHz through the HackRF/PortaPack in the RADIO and RADAR tabs instead.</div></div>
+    <div class="tab-content" id="left-nfc"><div class="panel-title">NFC</div><div class="hwstub" id="hw-nfc"></div><div style="font-size:.72em;color:var(--dim)">Tag read/write/emulate + a close-range skimmer-field detector. Needs a PN532 (USB or I²C).</div></div>
+    <div class="tab-content" id="left-nrf24"><div class="panel-title">NRF24</div><div class="hwstub" id="hw-nrf24"></div><div style="font-size:.72em;color:var(--dim)">2.4 GHz scanner/analyser (and, on the T-Embed, jamming). Needs an nRF24 on an SPI header.</div></div>
+    <div class="tab-content" id="left-ir"><div class="panel-title">IR — infrared</div><div class="hwstub" id="hw-ir"></div><div style="font-size:.72em;color:var(--dim)">Capture/replay IR remotes. Needs a gpio-ir / LIRC receiver+blaster (/dev/lirc*).</div></div>
+    <div class="tab-content" id="left-camera"><div class="panel-title">CAMERA</div><div class="hwstub" id="hw-camera"></div><div style="font-size:.72em;color:var(--dim)">Photo/video, QR scan and document OCR — as on the Cardputer Zero. Enables automatically when a camera appears at /dev/video* (CSI or USB webcam).</div></div>
+    <div class="tab-content" id="left-lora"><div class="panel-title">LORA / MESH</div><div class="hwstub" id="hw-lora"></div><div style="font-size:.72em;color:var(--dim)">Meshtastic / MeshCore scan + messaging. Needs an SX126x LoRa module (USB serial or SPI).</div></div>
+
   </div><!-- /left -->
 
   <!-- CENTER -->
@@ -6953,6 +7297,12 @@ function switchTab(id, btn) {
   if(id==='flipper') fzStatus();
   if(id==='stingray') srInit(); else srStop();
   if(id==='radar') radarStart(); else radarStop();
+  if(id==='comms'){ cmStatus(); cmContacts(); cmInbox(); }
+  if(id==='security'){ secSchedList(); secBundleList(); secWipeStatus(); }
+  if(id!=='jammer' && typeof jamStopWatch==='function') jamStopWatch();
+  if(id==='media'){ mdGamesList(); mdVoice('status'); }
+  if(id==='pipack') ppStatusRefresh();
+  if(['cc1101','nfc','nrf24','ir','camera','lora'].indexOf(id)>=0) hwDetect();
   // Widen the left column for the terminal so it's full-width; normal otherwise.
   const main=document.getElementById('main');
   if(main){ if(id==='terminal'||id==='stingray') main.classList.add('term-wide'); else main.classList.remove('term-wide'); }
@@ -9510,6 +9860,108 @@ switchTab=function(id,btn){ _origSwitchTab(id,btn); if(id==='radio'){ rmRefresh(
   }
   if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',init); else init();
 })();
+/* ===================== v22 PARITY FRONT-END ===================== */
+function gj(u){return fetch(u).then(r=>r.json()).catch(e=>({err:String(e)}));}
+
+/* ---- COMMS / Rat Mail ---- */
+let cmContactList=[];
+function cmStatus(){ gj('/api/comms/status').then(d=>{
+  document.getElementById('cm-status').innerHTML = d.haskey
+    ? '● <b>'+esc(d.name)+'</b> · key '+esc((d.fpr||'').slice(-8))+' · '+(d.inbox||0)+' in inbox'
+    : '○ no key yet — set a name and generate one';
+  if(d.name) document.getElementById('cm-name').placeholder=d.name;
+});}
+function cmSetName(){ const n=document.getElementById('cm-name').value.trim(); if(!n)return;
+  postJSON('/api/comms/setname',{name:n}).then(()=>{cmStatus();}); }
+function cmGenKey(){ const n=(document.getElementById('cm-name').value.trim())||'TunnelRat';
+  document.getElementById('cm-msg').textContent='generating key…';
+  postJSON('/api/comms/genkey',{name:n}).then(d=>{document.getElementById('cm-msg').textContent=d.err?('error: '+d.err):'key ready'; cmStatus();}); }
+function cmAddContact(){ const ip=document.getElementById('cm-ip').value.trim(); if(!ip)return;
+  document.getElementById('cm-msg').textContent='fetching their key…';
+  postJSON('/api/comms/addcontact',{ip:ip}).then(d=>{document.getElementById('cm-msg').textContent=d.err?('error: '+d.err):('added '+(d.name||ip)); cmContacts();}); }
+function cmContacts(){ gj('/api/comms/contacts').then(d=>{ cmContactList=d.contacts||[];
+  document.getElementById('cm-contacts').innerHTML = cmContactList.length? cmContactList.map(c=>
+    '<div style="display:flex;justify-content:space-between;gap:6px"><span>● '+esc(c.name)+' <span style="color:var(--border)">'+esc(c.ip)+'</span></span><span style="cursor:pointer" onclick="cmDel(\''+esc(c.fpr)+'\')">✕</span></div>').join('') : '<span style="color:var(--border)">no contacts yet</span>';
+  const sel=document.getElementById('cm-to'); sel.innerHTML=cmContactList.map((c,i)=>'<option value="'+i+'">'+esc(c.name)+' ('+esc(c.ip)+')</option>').join(''); }); }
+function cmDel(fpr){ postJSON('/api/comms/delcontact',{fpr:fpr}).then(()=>cmContacts()); }
+function cmSend(){ const i=document.getElementById('cm-to').value, t=document.getElementById('cm-text').value;
+  const c=cmContactList[i]; if(!c){document.getElementById('cm-msg').textContent='pick a contact';return;}
+  document.getElementById('cm-msg').textContent='encrypting + sending…';
+  postJSON('/api/comms/send',{fpr:c.fpr,ip:c.ip,text:t}).then(d=>{document.getElementById('cm-msg').textContent=d.err?('error: '+d.err):'sent'; if(!d.err)document.getElementById('cm-text').value='';}); }
+function cmInbox(){ gj('/api/comms/inbox').then(d=>{ const m=d.msgs||[];
+  document.getElementById('cm-inbox').innerHTML = m.length? m.map(x=>
+    '<div style="cursor:pointer;border-bottom:1px solid var(--ddim);padding:3px 0" onclick="cmRead(\''+esc(x.id)+'\')">✉ <b>'+esc(x.from)+'</b> <span style="color:var(--border)">'+esc(x.time)+'</span></div>').join('') : '<span style="color:var(--border)">empty</span>'; }); }
+function cmRead(id){ postJSON('/api/comms/read',{id:id}).then(d=>{ const v=document.getElementById('cm-read');
+  v.style.display='block'; v.textContent = d.err? ('error: '+d.err) : ('From: '+d.from+'   '+d.time+'\n\n'+d.text); }); }
+
+/* ---- SECURITY ---- */
+function secSchedList(){ gj('/api/security/sched/list').then(d=>document.getElementById('sec-sched').textContent=(d.text||'').trim()||'no scheduled jobs'); }
+function secSchedAdd(){ const n=document.getElementById('sec-sname').value.trim()||'job', m=document.getElementById('sec-smins').value||30, t=document.getElementById('sec-stype').value;
+  postJSON('/api/security/sched/add',{name:n,mins:m,type:t}).then(()=>secSchedList()); }
+function secBundle(){ document.getElementById('sec-msg').textContent='bundling…';
+  postJSON('/api/security/bundle/make',{}).then(d=>{document.getElementById('sec-msg').textContent=d.err?('error: '+d.err):('bundled '+d.files+' files'); secBundleList();}); }
+function secBundleList(){ gj('/api/security/bundle/list').then(d=>{ const b=d.bundles||[];
+  document.getElementById('sec-bundles').innerHTML=b.map(x=>'📦 '+esc(x.name)+' <span style="color:var(--border)">'+(x.bytes/1024|0)+' KB · '+esc(x.time)+'</span>').join('<br>'); }); }
+function secWipeStatus(){ gj('/api/security/wipe/status').then(d=>{
+  document.getElementById('sec-wipe-status').innerHTML = (d.hascode?'● duress code SET':'○ no duress code set')+' · vault '+((d.text||'').indexOf('none')>=0?'none':'present'); }); }
+function secSetCode(){ const c=document.getElementById('sec-newcode').value; if(c.length<4){document.getElementById('sec-msg').textContent='code must be 4+ chars';return;}
+  postJSON('/api/security/wipe/setcode',{code:c}).then(d=>{document.getElementById('sec-msg').textContent=d.msg||(d.ok?'code set':'failed'); document.getElementById('sec-newcode').value=''; secWipeStatus();}); }
+function secInitVault(){ if(!confirm('Create a 1 GB encrypted LUKS vault and move captures/comms/pgp/kismet into it?'))return;
+  document.getElementById('sec-msg').textContent='building vault…';
+  postJSON('/api/security/wipe/initvault',{mb:1024}).then(d=>document.getElementById('sec-msg').textContent=d.msg||(d.ok?'vault ready':'failed')); }
+function secArm(){ const c=document.getElementById('sec-armcode').value; if(!c){document.getElementById('sec-msg').textContent='enter the duress code';return;}
+  if(!confirm('ARM THE WIPE? If the code is correct this device is DESTROYED and must be re-flashed. There is no undo.'))return;
+  const ov=document.createElement('div'); ov.style.cssText='position:fixed;inset:0;z-index:9999;background:#000;color:#f60;display:flex;align-items:center;justify-content:center;font-size:2.4em;letter-spacing:.2em;animation:flk .3s infinite';
+  ov.innerHTML='<style>@keyframes flk{0%{background:#200}50%{background:#500}100%{background:#200}}</style>🔥 UPDATING… 🔥';
+  document.body.appendChild(ov);
+  postJSON('/api/security/wipe/arm',{code:c}); }
+
+/* ---- JAMMER ---- */
+let _jamTimer=null;
+function jamRender(d){ if(d.err){document.getElementById('jam-detail').textContent='error: '+d.err;return;}
+  const col=d.verdict==='SUSPECT'?'var(--xred)':(d.verdict==='busy'?'#e8a33a':'#33ff66');
+  const v=document.getElementById('jam-verdict'); v.textContent=d.verdict.toUpperCase(); v.style.color=col;
+  let t='iface      : '+(d.iface||'n/a')+'\n';
+  t+='noise floor: '+(d.noise!=null?d.noise+' dBm':'n/a')+'\n';
+  t+='wifi busy  : '+(d.busy_pct!=null?d.busy_pct+'%':'n/a')+'\n';
+  t+='BLE rate   : '+(d.ble_rate!=null?d.ble_rate+'/s':'n/a')+'\n';
+  t+='2.4G occ   : '+(d.hackrf_occ!=null?(d.hackrf_occ*100|0)+'%':'no HackRF in SDR mode')+'\n';
+  t+='baseline   : '+(d.baselined?'set':'NOT SET — hit "Set baseline" in clean air')+'\n';
+  if(d.flags&&d.flags.length) t+='\n⚠ '+d.flags.join('\n⚠ ');
+  document.getElementById('jam-detail').textContent=t; }
+function jamScan(){ gj('/api/jammer/scan').then(jamRender); }
+function jamBaseline(){ document.getElementById('jam-detail').textContent='capturing baseline…'; gj('/api/jammer/baseline').then(()=>{jamScan();}); }
+function jamWatch(){ const b=document.getElementById('jam-watchbtn');
+  if(_jamTimer){ jamStopWatch(); return; }
+  b.textContent='⏹ Stop'; jamScan(); _jamTimer=setInterval(jamScan,5000); }
+function jamStopWatch(){ if(_jamTimer){clearInterval(_jamTimer);_jamTimer=null;} const b=document.getElementById('jam-watchbtn'); if(b)b.textContent='▶ Watch'; }
+
+/* ---- MEDIA ---- */
+function mdYtSearch(){ const q=document.getElementById('md-yt').value.trim(); if(!q)return;
+  document.getElementById('md-yt-res').textContent='searching…';
+  postJSON('/api/media/youtube/search',{q:q}).then(d=>{ if(d.err){document.getElementById('md-yt-res').textContent='error: '+d.err;return;}
+    document.getElementById('md-yt-res').innerHTML=(d.results||[]).map(r=>'<div style="cursor:pointer;padding:3px 0;border-bottom:1px solid var(--ddim)" onclick="mdYtPlay(\''+esc(r.url)+'\')">▶ '+esc(r.title)+'</div>').join(''); }); }
+function mdYtPlay(u){ document.getElementById('md-msg').textContent='playing on the uConsole screen…'; postJSON('/api/media/youtube/play',{url:u}); }
+function mdYtStop(){ postJSON('/api/media/youtube/stop',{}); document.getElementById('md-msg').textContent='stopped'; }
+function mdVoice(act){ document.getElementById('md-voice').textContent=act+'…';
+  postJSON('/api/media/voice/'+act,{}).then(d=>document.getElementById('md-voice').textContent=(d.text||'').trim()||'done'); }
+function mdGamesList(){ gj('/api/games/list').then(d=>{ const g=d.games||[];
+  document.getElementById('md-games').innerHTML = g.length? g.map(x=>'<div style="display:flex;justify-content:space-between;padding:2px 0">'+(x.ready?'<span style="cursor:pointer;color:var(--sec)" onclick="mdGamesPlay(\''+x.id+'\')">🎮 '+esc(x.name)+'</span>':'<span style="color:var(--border)">🎮 '+esc(x.name)+'</span>')+'<span style="color:'+(x.ready?'#33ff66':'var(--border)')+'">'+(x.ready?'ready':'not installed')+'</span></div>').join('') : '<span style="color:var(--border)">hit Install games</span>'; }); }
+function mdGamesPlay(id){ postJSON('/api/games/play',{id:id}).then(d=>document.getElementById('md-msg').textContent=d.err?('error: '+d.err):('launched '+id+' on the uConsole screen')); }
+function mdGamesInstall(){ document.getElementById('md-msg').textContent='installing games in the background…'; postJSON('/api/games/install',{}).then(d=>document.getElementById('md-msg').textContent=d.msg||'started'); }
+
+/* ---- PIPACK ---- */
+function ppConfig(){ postJSON('/api/pipack/config',{host:document.getElementById('pp-host').value,port:document.getElementById('pp-port').value,api_key:document.getElementById('pp-key').value,ssid:document.getElementById('pp-ssid').value,pass:document.getElementById('pp-pass').value}).then(()=>{document.getElementById('pp-status').textContent='saved';}); }
+function ppJoin(){ document.getElementById('pp-status').textContent='joining hotspot…'; postJSON('/api/pipack/join',{}).then(d=>document.getElementById('pp-status').textContent=d.msg||(d.ok?'joined':'failed')); }
+function ppStatusRefresh(){ gj('/api/pipack/status').then(d=>{ if(d.err||d.msg&&!d.ok){document.getElementById('pp-status').textContent=d.msg||d.err||'no link';return;}
+  document.getElementById('pp-status').textContent=JSON.stringify(d,null,1); }); }
+function ppWardrive(on){ postJSON('/api/pipack/wardrive',{on:on}).then(()=>ppStatusRefresh()); }
+function ppUpload(){ document.getElementById('pp-status').textContent='uploading to WiGLE…'; postJSON('/api/pipack/upload',{}).then(d=>document.getElementById('pp-status').textContent=d.msg||JSON.stringify(d)); }
+
+/* ---- hardware stub auto-detect ---- */
+function hwDetect(){ gj('/api/hw/detect').then(d=>{ ['cc1101','nfc','nrf24','ir','camera','lora'].forEach(k=>{
+  const e=document.getElementById('hw-'+k); if(!e)return; const on=!!d[k];
+  e.className='hwstub '+(on?'on':'off'); e.textContent=on?'● hardware detected — module active':'○ no hardware detected — module inactive'; }); }); }
 </script>
 </body>
 </html>'''
