@@ -22,6 +22,7 @@ Tunnel R.A.T. (Remote Access & Traffic interception) is a comprehensive network 
 Tunnel R.A.T. also runs on other hardware — each edition lives in its own self-contained folder:
 
 - **[uConsole Edition](uConsole-Edition/)** — the full platform ported to the ClockworkPi uConsole (CM4) on ak-rex DragonOS. Same dashboard, tools, and rat UI as the NanoPi build, plus an AIO SDR auto-detect panel in the RADIO tab. Install steps and details in [`uConsole-Edition/README.md`](uConsole-Edition/README.md).
+- **[T-Embed CC1101 Edition](https://github.com/CyberChuck01/TunnelRAT-TEmbed-CC1101)** — a pocket RF/pentest multitool on the LilyGO T-Embed CC1101 (ESP32-S3): Wi-Fi / BLE / Sub-GHz / nRF24 / NFC / IR, live radar, Prowl & Net Guard IDS, SubGHz & IR signal libraries, NFC clone, BadUSB, and a themed WebUI with SD file manager. **[⚡ Flash it in your browser](https://cyberchuck01.github.io/TunnelRAT-TEmbed-CC1101/)** — one click, no IDE.
 
 ---
 
