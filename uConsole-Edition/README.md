@@ -21,6 +21,30 @@ tunnel-rat-uconsole/
     wardrive-logger.sh               WARDRIVE tab: kismet/airodump logging
     surveillance_ouis.txt            sightings watchlist seed (Flock/Axon/…)
     payloads/sightings-tracker.sh    RECON: scan Wi-Fi+BLE for surveillance OUIs
+    tunnel-rat-uconsole-comms.py             COMMS: Rat Mail PGP messaging backend
+    tunnel-rat-uconsole-ratmail-listener.py  COMMS: inbound mail listener (:8765 service)
+    tunnel-rat-uconsole-burn.sh              SECURITY: duress "burn the house down" wipe + LUKS vault
+    tunnel-rat-uconsole-bundle.py            SECURITY: hashed, GPS-tagged evidence bundles
+    tunnel-rat-uconsole-sched.py             SECURITY: unattended scheduled scans (systemd timer)
+    tunnel-rat-uconsole-jamdet.py            JAMMER: passive interference detector (iw/BLE/HackRF)
+    tunnel-rat-uconsole-voice.py             MEDIA: voice-passphrase unlock (numpy DTW)
+    tunnel-rat-uconsole-youtube.py           MEDIA: YouTube on the screen (yt-dlp + mpv)
+    tunnel-rat-uconsole-games.sh             MEDIA: DOS games (Wolf3D/Doom/Catacomb/PoP/Xargon)
+    tunnel-rat-uconsole-pipack.py            PIPACK: remote control of the PiPack wardrive rig
+
+## v22 — parity with the Cardputer Zero + T-Embed CC1101
+
+The uConsole web dashboard already matched the Cardputer Zero's hub tab-for-tab;
+v22 adds the on-device features the Cardputer/T-Embed had gained:
+
+| Tab | What it does |
+|-----|--------------|
+| **COMMS** | Rat Mail — PGP messages between Tunnel R.A.T. devices over WiFi (same wire protocol/port 8765 as the Cardputer, so they interoperate). |
+| **SECURITY** | Unattended scan scheduler, hashed + GPS-tagged evidence bundles, and the code-gated duress wipe (scorched earth, optional LUKS vault). |
+| **JAMMER** | Passive interference/jam detector — WiFi noise floor + busy%, BLE advert rate, and HackRF 2.4 GHz wideband occupancy. |
+| **MEDIA** | YouTube on the uConsole screen, voice-passphrase unlock, and the DOS games. |
+| **PIPACK** | Remote control of the PiPack wardrive rig over its hotspot. |
+| **CC1101 / NFC / NRF24 / IR / CAMERA / LORA** | Stub tabs that stay greyed out until the matching hardware is attached (auto-detected via `/api/hw/detect`). The uConsole covers sub-GHz through the HackRF/PortaPack instead. |
   vendor/                            bundled so PGP + terminal work OFFLINE
     openpgp.min.js  xterm.min.js  xterm.min.css
 ```
